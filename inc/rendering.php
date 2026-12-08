@@ -164,9 +164,9 @@ add_action( 'begin_fetch_post_thumbnail_html', __NAMESPACE__ . '\prime_running_l
 /**
  * Renders a media site featured image after core resolves the post and fetches its image on the content site.
  *
- * Core's first fetch uses the content site's loading policy and advances its media counters. Preserve that policy
- * without rerunning loading optimization for the replacement image. Each render carries its own marker so other
- * images, including nested renders of the same attachment, keep their own loading behavior.
+ * Core's first fetch uses the content site's loading policy and advances its media counters. Preserve its loading
+ * attributes on the replacement. From WordPress 6.4, each render carries its own marker to skip the second loading
+ * calculation and let nested images keep their own loading behavior.
  *
  * @param string       $html              The post thumbnail HTML.
  * @param int          $post_id           The post ID.
@@ -176,7 +176,7 @@ add_action( 'begin_fetch_post_thumbnail_html', __NAMESPACE__ . '\prime_running_l
  * @return string The post thumbnail HTML.
  */
 function filter_post_thumbnail_html( $html, $post_id, $post_thumbnail_id, $size, $attr ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the filter callback signature.
-	if ( ! should_switch_for_attachment( $post_thumbnail_id ) ) {
+	if ( '' === $html || ! should_switch_for_attachment( $post_thumbnail_id ) ) {
 		return $html;
 	}
 
@@ -186,7 +186,7 @@ function filter_post_thumbnail_html( $html, $post_id, $post_thumbnail_id, $size,
 
 	return with_media_site(
 		static function () use ( $html, $post_thumbnail_id, $size, $attr ) {
-			return render_post_thumbnail( $html, (int) $post_thumbnail_id, $size, $attr );
+			return render_post_thumbnail( $html, (int) $post_thumbnail_id, $size, $attr, is_wp_version_compatible( '6.4' ) );
 		}
 	);
 }
@@ -195,17 +195,17 @@ add_filter( 'post_thumbnail_html', __NAMESPACE__ . '\filter_post_thumbnail_html'
 /**
  * Renders the media site's attachment with the loading attributes from the first fetch.
  *
- * WordPress 6.4 introduced a loading short-circuit whose arguments include the image attributes. Older releases
- * use the normal attachment-image loading defaults for the second fetch.
+ * WordPress 6.2 introduced the HTML tag processor. WordPress 6.4 added the hook that skips the second loading pass.
  *
- * @param string       $html          Core's initial thumbnail HTML.
- * @param int          $attachment_id Image attachment ID.
- * @param string|int[] $size          Image size.
- * @param array        $attr          Image attributes.
+ * @param string       $html                      Core's initial thumbnail HTML.
+ * @param int          $attachment_id             Image attachment ID.
+ * @param string|int[] $size                      Image size.
+ * @param array        $attr                      Image attributes.
+ * @param bool         $skip_loading_optimization Whether core can skip the second loading calculation.
  * @return string Thumbnail HTML.
  */
-function render_post_thumbnail( string $html, int $attachment_id, $size, array $attr ): string {
-	if ( ! is_wp_version_compatible( '6.4' ) ) {
+function render_post_thumbnail( string $html, int $attachment_id, $size, array $attr, bool $skip_loading_optimization ): string {
+	if ( ! class_exists( WP_HTML_Tag_Processor::class ) ) {
 		return wp_get_attachment_image( $attachment_id, $size, false, $attr );
 	}
 
@@ -219,9 +219,17 @@ function render_post_thumbnail( string $html, int $attachment_id, $size, array $
 
 		if ( is_string( $value ) ) {
 			$attr[ $name ] = $value;
+		} elseif ( 'loading' === $name || 'decoding' === $name ) {
+			$attr[ $name ] = false;
 		} else {
 			unset( $attr[ $name ] );
 		}
+	}
+
+	// On 6.2 and 6.3 the replacement uses the attachment-image context. Explicit loading=false keeps core from
+	// adding lazy loading when the first pass omitted it. Copying fetchpriority preserves 6.3's high-priority image.
+	if ( ! $skip_loading_optimization ) {
+		return wp_get_attachment_image( $attachment_id, $size, false, $attr );
 	}
 
 	$marker                            = wp_generate_uuid4();
@@ -241,11 +249,25 @@ function render_post_thumbnail( string $html, int $attachment_id, $size, array $
 	add_filter( 'wp_get_attachment_image_attributes', $remove_marker, PHP_INT_MIN );
 
 	try {
-		return wp_get_attachment_image( $attachment_id, $size, false, $attr );
+		$html = wp_get_attachment_image( $attachment_id, $size, false, $attr );
 	} finally {
 		remove_filter( 'pre_wp_get_loading_optimization_attributes', $skip_loading, PHP_INT_MAX );
 		remove_filter( 'wp_get_attachment_image_attributes', $remove_marker, PHP_INT_MIN );
 	}
+
+	// A callback can remove the attributes filter before it runs.
+	if ( false === strpos( $html, $marker ) ) {
+		return $html;
+	}
+
+	$image = new WP_HTML_Tag_Processor( $html );
+	while ( $image->next_tag() ) {
+		if ( $marker === $image->get_attribute( 'data-nml-thumbnail-render' ) ) {
+			$image->remove_attribute( 'data-nml-thumbnail-render' );
+		}
+	}
+
+	return $image->get_updated_html();
 }
 
 /**
@@ -478,6 +500,39 @@ function filter_post_gallery( string $output, $attr, int $instance ): string { /
 	}
 }
 add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
+
+/**
+ * Warms shared image caches in one trip before core filters the content's image tags.
+ *
+ * @param string $content Content markup.
+ * @return string Unchanged content markup.
+ */
+function prime_content_image_caches( $content ) {
+	// Skip passes where core already filtered the tags or temporarily removed its filter, such as excerpt generation.
+	$core_priority = has_filter( current_filter(), 'wp_filter_content_tags' );
+	if ( false === $core_priority || $core_priority <= 11 || is_media_site() || get_site_id() === get_current_blog_id() ) {
+		return $content;
+	}
+
+	if ( preg_match_all( '/wp-image-([0-9]+)/i', $content, $matches ) < 2 ) {
+		return $content;
+	}
+
+	$ids = array_filter( wp_parse_id_list( $matches[1] ), __NAMESPACE__ . '\is_media_site_attachment' );
+	if ( count( $ids ) >= 2 ) {
+		with_media_site(
+			static function () use ( $ids ) {
+				_prime_post_caches( $ids, false, true );
+			}
+		);
+	}
+
+	return $content;
+}
+add_filter( 'the_content', __NAMESPACE__ . '\prime_content_image_caches', 11 );
+add_filter( 'the_excerpt', __NAMESPACE__ . '\prime_content_image_caches', 11 );
+add_filter( 'widget_text_content', __NAMESPACE__ . '\prime_content_image_caches', 11 );
+add_filter( 'widget_block_content', __NAMESPACE__ . '\prime_content_image_caches', 11 );
 
 /**
  * Resolves dimensions against media site metadata before core computes loading attributes.

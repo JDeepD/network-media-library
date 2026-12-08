@@ -57,11 +57,12 @@ These work without changes: `wp_get_attachment_image_src()`, `wp_get_attachment_
 
 ### Rendering behavior
 
-* Featured images render first through core on the post's site, then on the media site in `post_thumbnail_html`. The replacement reads alt text and responsive sizes from the media site. Callbacks on `wp_get_attachment_image` and `wp_get_attachment_image_attributes` can run on both sites. In the first pass the attachment post passed to the attributes filter can be missing or have the same ID as an unrelated local post. Filters installed only between `begin_fetch_post_thumbnail_html` and `end_fetch_post_thumbnail_html` run during the first pass. The final `post_thumbnail_html` callbacks run on the post's site and receive the replacement.
-* From WordPress 6.4, the replacement keeps `loading`, `fetchpriority` and `decoding` from core's first fetch in featured-image context. The media-site render skips a second loading calculation for that image. WordPress 5.5 through 6.3 use core's attachment-image loading behavior for the replacement.
+* Core first fetches the featured image on the post's site. An empty result keeps the image hidden. The final featured-image markup comes from the media-site render, which reads the shared attachment's alt text and responsive sizes. Filters installed only between `begin_fetch_post_thumbnail_html` and `end_fetch_post_thumbnail_html`, and content-site-specific changes made through `wp_get_attachment_image` or `wp_get_attachment_image_attributes`, apply to the first fetch. Themes should use `post_thumbnail_html` to change the final markup on the post's site.
+* From WordPress 6.2, the replacement copies loading attributes from the first fetch, including `fetchpriority` from WordPress 6.3. From WordPress 6.4, it also skips core's second loading calculation. WordPress 5.5 through 6.1 use core's attachment-image loading behavior for the replacement.
 * Direct `wp_get_attachment_image_src()` calls for a shared JPEG downsize once on each site. For attachments without an image, such as a PDF without a preview, passing `$icon = true` adds a second media-site downsize during core's icon lookup.
 * Featured images load from the media site in one batch at the first featured image in the main loop, custom `WP_Query` loops (including nested loops), Query Loop, and Latest Posts from WordPress 7.1. Running loops on the same site batch together. Each loop checks its results once, including when a query runs again. Use `prime_post_thumbnail_caches()` for REST collections, `foreach` over `get_posts()`, and other lists outside a loop.
 * From WordPress 6.0, content images get width and height before core calculates loading attributes. Responsive sources are generated afterward on the media site, including in excerpts, widgets, REST `content.rendered`, block templates, and template parts that call `wp_filter_content_tags()`. WordPress 5.5 through 5.9 keep attributes already in the markup and skip automatic dimensions and responsive sources for shared images.
+* Sites with legacy local uploads must configure `network-media-library/is_media_site_attachment` to return `false` for those IDs. This keeps a local `wp-image-N` class pointing to the local image when the media site has an attachment with the same ID.
 * The content width and height decision filter runs on the content site. For a shared image, the srcset decision filter can run on both sites. The media-site decision governs the generated srcset, and the media-site metadata lookup uses WordPress's object cache.
 * A gallery renders from the media site unless every attachment it lists is marked as local. Each gallery uses a single site.
 
@@ -76,10 +77,10 @@ Measured on WordPress 7.1.5 and PHP 8.3 with no local attachment ID collisions. 
 | Featured image, warm with VIP-style resizer | 4 / 0 | 3 / 0 | 1 | 3 |
 | Content block, 1 image, cold | 0 / 1 | 1 / 1 | 1 | 2 |
 | Content block, 1 image, warm | 0 / 0 | 0 / 0 | 1 | 2 |
-| Content block, 5 images, cold | 2 / 2 | 2 / 5 | 1 | 10 |
-| Content block, 5 images, warm | 1 / 0 | 1 / 0 | 1 | 10 |
+| Content block, 5 images, cold | 2 / 2 | 2 / 2 | 1 | 11 |
+| Content block, 5 images, warm | 1 / 0 | 1 / 0 | 1 | 11 |
 
-The featured-image replacement adds one media-site render after the two switches that resolve the image source for core's first fetch. In content, each shared image can switch for dimensions and again for responsive sources. Core's per-image hooks do not expose the whole attachment list for a media-site batch. Existing width and height or srcset can skip the corresponding switch.
+The featured-image replacement adds one media-site render after the two switches that resolve the image source for core's first fetch. For content, excerpts, and widgets that core filters after priority 11, one switch warms the media site caches when the markup contains at least two distinct shared image IDs. Each shared image can still switch for dimensions and responsive sources. Existing width and height or srcset can skip the corresponding switch.
 
 ## Usage
 

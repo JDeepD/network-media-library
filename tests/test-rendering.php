@@ -19,6 +19,7 @@ use function Network_Media_Library\get_attachment_url;
 use function Network_Media_Library\has_custom_logo;
 use function Network_Media_Library\is_media_site_attachment;
 use function Network_Media_Library\prime_post_thumbnail_caches;
+use function Network_Media_Library\render_post_thumbnail;
 use function Network_Media_Library\with_blog;
 
 /**
@@ -140,6 +141,41 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * A block of five content images loads media posts and metadata in two cold queries.
+	 */
+	public function test_content_images_load_in_one_media_site_batch() {
+		$content = '';
+		$ids     = [];
+
+		for ( $index = 0; $index < 5; ++$index ) {
+			list( $id, $url ) = $this->create_media_image();
+			$ids[]            = $id;
+			$class            = ( 0 === $index ? 'WP-IMAGE-' : 'wp-image-' ) . $id;
+			$content         .= '<!-- wp:image --><figure class="wp-block-image"><img src="' . esc_url( $url ) . '" alt="" class="' . $class . '" /></figure><!-- /wp:image -->';
+		}
+
+		with_blog(
+			$this->media_site_id,
+			static function () use ( $ids ) {
+				foreach ( $ids as $id ) {
+					wp_cache_delete( $id, 'posts' );
+					wp_cache_delete( $id, 'post_meta' );
+				}
+			}
+		);
+
+		$html    = '';
+		$queries = $this->count_queries(
+			static function () use ( $content, &$html ) {
+				$html = apply_filters( 'the_content', $content );
+			}
+		);
+
+		$this->assertSame( 5, substr_count( $html, 'srcset="' ) );
+		$this->assertSame( 2, $queries['media'] );
+	}
+
+	/**
 	 * Images uploaded to the content site before the plugin keep their own srcset next to media site images.
 	 */
 	public function test_content_images_from_the_local_site_use_local_attributes() {
@@ -239,12 +275,17 @@ class Test_Rendering extends Multisite_Test_Case {
 	 * Removing core's content tag filter late turns off media site image attributes too.
 	 */
 	public function test_removing_core_content_tags_filter_skips_media_images() {
-		list( $attachment_id, $url ) = $this->create_media_image();
-		$switches                    = new \MockAction();
+		list( $attachment_id, $url )  = $this->create_media_image();
+		list( $other_id, $other_url ) = $this->create_media_image();
+		$switches                     = new \MockAction();
 
 		remove_filter( 'the_content', 'wp_filter_content_tags', 12 );
 		add_action( 'switch_blog', [ $switches, 'action' ] );
-		$html = apply_filters( 'the_content', '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />' );
+		$html = apply_filters(
+			'the_content',
+			'<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />' .
+			'<img src="' . esc_url( $other_url ) . '" alt="" class="wp-image-' . $other_id . '" />'
+		);
 		remove_action( 'switch_blog', [ $switches, 'action' ] );
 
 		$this->assertStringNotContainsString( 'srcset=', $html );
@@ -874,6 +915,30 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Suppressing the content-site fetch keeps the featured image hidden.
+	 */
+	public function test_post_thumbnail_respects_content_site_suppression() {
+		list( $attachment_id ) = $this->create_media_image();
+		$post_id               = self::factory()->post->create();
+		$content_site_id       = $this->content_site_id;
+		$sites                 = [];
+
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+		add_filter(
+			'wp_get_attachment_image',
+			static function ( $html ) use ( $content_site_id, &$sites ) {
+				$site_id = get_current_blog_id();
+				$sites[] = $site_id;
+
+				return $content_site_id === $site_id ? '' : $html;
+			}
+		);
+
+		$this->assertSame( '', get_the_post_thumbnail( $post_id, 'medium' ) );
+		$this->assertSame( [ $content_site_id ], $sites );
+	}
+
+	/**
 	 * Attachment image filters added and removed inside the media render take effect immediately.
 	 */
 	public function test_post_thumbnail_render_respects_filter_changes() {
@@ -945,6 +1010,32 @@ class Test_Rendering extends Multisite_Test_Case {
 		$this->assertFalse( has_filter( 'wp_get_attachment_image', $mark ) );
 		$this->assertSame( [ $this->content_site_id ], $calls );
 		$this->assertStringNotContainsString( '<!-- marked -->', $html );
+	}
+
+	/**
+	 * Removing the attachment attribute filters mid-render cannot leak the loading marker.
+	 */
+	public function test_post_thumbnail_removes_marker_when_attribute_filters_are_removed() {
+		list( $attachment_id ) = $this->create_media_image();
+		$post_id               = self::factory()->post->create();
+		$media_site_id         = $this->media_site_id;
+
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+		add_filter(
+			'wp_get_attachment_image_context',
+			static function ( $context ) use ( $media_site_id ) {
+				if ( get_current_blog_id() === $media_site_id ) {
+					remove_all_filters( 'wp_get_attachment_image_attributes' );
+				}
+
+				return $context;
+			}
+		);
+
+		$html = get_the_post_thumbnail( $post_id, 'medium' );
+
+		$this->assertStringContainsString( 'srcset="', $html );
+		$this->assertStringNotContainsString( 'data-nml-thumbnail-render', $html );
 	}
 
 	/**
@@ -1048,6 +1139,38 @@ class Test_Rendering extends Multisite_Test_Case {
 		$html = get_the_post_thumbnail( $post_id, 'medium' );
 
 		$this->assertStringContainsString( 'fetchpriority="high"', $html );
+		$this->assertStringNotContainsString( 'loading=', $html );
+	}
+
+	/**
+	 * The pre-6.4 path passes explicit loading attributes to core.
+	 */
+	public function test_post_thumbnail_passes_loading_attributes_to_core_before_6_4() {
+		list( $attachment_id ) = $this->create_media_image();
+		$media_attributes      = [];
+
+		add_filter(
+			'pre_wp_get_loading_optimization_attributes',
+			static function ( $loading, $tag, $attr ) use ( &$media_attributes ) {
+				$media_attributes = $attr;
+
+				return $loading;
+			},
+			10,
+			3
+		);
+
+		$html = with_blog(
+			$this->media_site_id,
+			static function () use ( $attachment_id ) {
+				return render_post_thumbnail( '<img fetchpriority="high" decoding="sync">', $attachment_id, 'medium', [], false );
+			}
+		);
+
+		$this->assertArrayNotHasKey( 'data-nml-thumbnail-render', $media_attributes );
+		$this->assertSame( false, $media_attributes['loading'] ?? null );
+		$this->assertStringContainsString( 'fetchpriority="high"', $html );
+		$this->assertStringContainsString( 'decoding="sync"', $html );
 		$this->assertStringNotContainsString( 'loading=', $html );
 	}
 
