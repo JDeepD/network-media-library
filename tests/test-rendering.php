@@ -9,13 +9,16 @@ namespace Network_Media_Library\Tests;
 
 use RuntimeException;
 use WP_Query;
+use function Network_Media_Library\add_media_image_attributes;
 use function Network_Media_Library\attachment_is_image;
+use function Network_Media_Library\downsize_image;
 use function Network_Media_Library\filter_post_gallery;
 use function Network_Media_Library\get_attachment_caption;
 use function Network_Media_Library\get_attachment_image;
 use function Network_Media_Library\get_attachment_url;
 use function Network_Media_Library\has_custom_logo;
 use function Network_Media_Library\is_media_site_attachment;
+use function Network_Media_Library\post_thumbnail_renders;
 use function Network_Media_Library\prime_post_thumbnail_caches;
 use function Network_Media_Library\with_blog;
 
@@ -200,34 +203,202 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
-	 * The end of a post thumbnail only restores a switch that its start made.
+	 * A featured image the site marks as local is rendered from the local site without switching.
 	 */
-	public function test_post_thumbnail_end_restores_only_its_own_switch() {
-		$other_site_id = self::factory()->blog->create();
+	public function test_post_thumbnail_marked_local_renders_locally() {
+		list( $media_id )             = $this->create_media_image();
+		list( $local_id, $local_url ) = $this->create_local_image( $media_id );
+		$post_id                      = self::factory()->post->create();
+		$filter                       = static function ( $is_media, $attachment_id ) use ( $local_id ) {
+			return $local_id === $attachment_id ? false : $is_media;
+		};
+		$switches                     = new \MockAction();
 
-		switch_to_blog( $other_site_id );
-		do_action( 'end_fetch_post_thumbnail_html', 1, 2, 'thumbnail' );
-		$current = get_current_blog_id();
-		restore_current_blog();
+		update_post_meta( $local_id, '_wp_attachment_image_alt', 'A local field' );
+		update_post_meta( $post_id, '_thumbnail_id', $local_id );
 
-		$this->assertSame( $other_site_id, $current );
+		add_filter( 'network-media-library/is_media_site_attachment', $filter, 10, 2 );
+		add_action( 'switch_blog', [ $switches, 'action' ] );
+		$html = get_the_post_thumbnail( $post_id, 'full' );
+		remove_action( 'switch_blog', [ $switches, 'action' ] );
+		remove_filter( 'network-media-library/is_media_site_attachment', $filter, 10 );
+
+		$this->assertStringContainsString( 'src="' . esc_url( $local_url ) . '"', $html );
+		$this->assertStringContainsString( 'alt="A local field"', $html );
+		$this->assertSame( 0, $switches->get_call_count() );
 	}
 
 	/**
-	 * A featured image the site marks as local is rendered without switching.
+	 * An exception while a featured image renders on the media site leaves the request on its own site.
 	 */
-	public function test_post_thumbnail_marked_local_does_not_switch() {
-		$filter = static function () {
-			return false;
+	public function test_post_thumbnail_exception_while_rendering_restores_the_site() {
+		list( $attachment_id ) = $this->create_media_image();
+		$post_id               = self::factory()->post->create();
+		$throw                 = static function () {
+			throw new RuntimeException( 'Attributes failed.' );
 		};
 
-		add_filter( 'network-media-library/is_media_site_attachment', $filter );
-		do_action( 'begin_fetch_post_thumbnail_html', 1, 2, 'thumbnail' );
-		$current = get_current_blog_id();
-		do_action( 'end_fetch_post_thumbnail_html', 1, 2, 'thumbnail' );
-		remove_filter( 'network-media-library/is_media_site_attachment', $filter );
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
 
-		$this->assertSame( $this->content_site_id, $current );
+		add_filter( 'wp_get_attachment_image_attributes', $throw );
+		try {
+			get_the_post_thumbnail( $post_id, 'medium' );
+			$this->fail( 'The rendering exception did not propagate.' );
+		} catch ( RuntimeException $exception ) {
+			$this->assertSame( 'Attributes failed.', $exception->getMessage() );
+		} finally {
+			remove_filter( 'wp_get_attachment_image_attributes', $throw );
+		}
+
+		$this->assertFalse( ms_is_switched() );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+		$this->assertSame( [], post_thumbnail_renders() );
+		$this->assertSame( get_option( 'home' ), get_home_url( $this->content_site_id ), 'The next lookup reads the content site.' );
+
+		$html = get_the_post_thumbnail( $post_id, 'medium' );
+		$this->assertStringContainsString( esc_url( $this->get_media_image_url( $attachment_id, 'medium' ) ), $html );
+		$this->assertStringContainsString( 'srcset="', $html );
+		$this->assertSame( [], post_thumbnail_renders() );
+	}
+
+	/**
+	 * An exception before the media site render doesn't change later image lookups.
+	 */
+	public function test_post_thumbnail_exception_before_rendering_leaves_later_lookups_alone() {
+		list( $attachment_id ) = $this->create_media_image();
+		$medium_url            = $this->get_media_image_url( $attachment_id, 'medium' );
+		$post_id               = self::factory()->post->create();
+		$throw                 = static function () {
+			throw new RuntimeException( 'Image src failed.' );
+		};
+
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		add_filter( 'wp_get_attachment_image_src', $throw, 10 );
+		try {
+			get_the_post_thumbnail( $post_id, 'medium' );
+			$this->fail( 'The exception did not propagate.' );
+		} catch ( RuntimeException $exception ) {
+			$this->assertSame( 'Image src failed.', $exception->getMessage() );
+		} finally {
+			remove_filter( 'wp_get_attachment_image_src', $throw, 10 );
+		}
+
+		$this->assertFalse( ms_is_switched() );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+
+		$image = wp_get_attachment_image_src( $attachment_id, 'medium' );
+		$this->assertIsArray( $image );
+		$this->assertSame( $medium_url, $image[0] );
+		$this->assertStringContainsString( 'srcset="', get_the_post_thumbnail( $post_id, 'medium' ) );
+	}
+
+	/**
+	 * A featured image rendered while another one starts is looked up on the content site.
+	 */
+	public function test_nested_post_thumbnail_resolves_its_post_on_the_content_site() {
+		list( $outer_attachment_id ) = $this->create_media_image();
+		list( $inner_attachment_id ) = $this->create_media_image();
+		$outer_post_id               = self::factory()->post->create();
+		$inner_post_id               = self::factory()->post->create();
+		$inner_html                  = null;
+		$nested                      = static function ( $post_id ) use ( $outer_post_id, $inner_post_id, &$inner_html ) {
+			if ( $outer_post_id === $post_id && null === $inner_html ) {
+				$inner_html = get_the_post_thumbnail( $inner_post_id, 'medium' );
+			}
+		};
+
+		$this->update_media_meta( $outer_attachment_id, '_wp_attachment_image_alt', 'Outer' );
+		$this->update_media_meta( $inner_attachment_id, '_wp_attachment_image_alt', 'Inner' );
+		update_post_meta( $outer_post_id, '_thumbnail_id', $outer_attachment_id );
+		update_post_meta( $inner_post_id, '_thumbnail_id', $inner_attachment_id );
+
+		// The last callback on the action, where this plugin used to switch to the media site.
+		add_action( 'begin_fetch_post_thumbnail_html', $nested, PHP_INT_MAX );
+		$outer_html = get_the_post_thumbnail( $outer_post_id, 'medium' );
+		remove_action( 'begin_fetch_post_thumbnail_html', $nested, PHP_INT_MAX );
+
+		$this->assertStringContainsString( esc_url( $this->get_media_image_url( $inner_attachment_id, 'medium' ) ), $inner_html );
+		$this->assertStringContainsString( 'alt="Inner"', $inner_html );
+		$this->assertStringContainsString( esc_url( $this->get_media_image_url( $outer_attachment_id, 'medium' ) ), $outer_html );
+		$this->assertStringContainsString( 'alt="Outer"', $outer_html );
+		$this->assertSame( [], post_thumbnail_renders() );
+	}
+
+	/**
+	 * Filters added when a featured image starts and removed when it ends apply to the media site render.
+	 */
+	public function test_post_thumbnail_render_uses_filters_added_for_the_fetch() {
+		list( $attachment_id ) = $this->create_media_image();
+		$post_id               = self::factory()->post->create();
+		$attributes            = static function ( $attr ) {
+			$attr['data-site'] = get_current_blog_id();
+
+			return $attr;
+		};
+		$begin                 = static function () use ( $attributes ) {
+			add_filter( 'wp_get_attachment_image_attributes', $attributes );
+		};
+		$end                   = static function () use ( $attributes ) {
+			remove_filter( 'wp_get_attachment_image_attributes', $attributes );
+		};
+
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		add_action( 'begin_fetch_post_thumbnail_html', $begin );
+		add_action( 'end_fetch_post_thumbnail_html', $end );
+		$html = get_the_post_thumbnail( $post_id, 'medium' );
+
+		$this->assertStringContainsString( 'data-site="' . $this->media_site_id . '"', $html );
+		$this->assertFalse( has_filter( 'wp_get_attachment_image_attributes', $attributes ) );
+	}
+
+	/**
+	 * Without the wp_get_attachment_image filter, as before WordPress 5.6, featured images render with their HTML filter.
+	 */
+	public function test_post_thumbnail_renders_without_the_attachment_image_filter() {
+		list( $attachment_id ) = $this->create_media_image();
+		$medium_url            = $this->get_media_image_url( $attachment_id, 'medium' );
+		$post_id               = self::factory()->post->create();
+
+		$this->update_media_meta( $attachment_id, '_wp_attachment_image_alt', 'A canola field' );
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		remove_filter( 'wp_get_attachment_image', 'Network_Media_Library\\filter_wp_get_attachment_image', PHP_INT_MAX );
+		$html = get_the_post_thumbnail( $post_id, 'medium', [ 'class' => 'custom' ] );
+
+		$this->assertStringContainsString( 'src="' . esc_url( $medium_url ) . '"', $html );
+		$this->assertStringContainsString( 'alt="A canola field"', $html );
+		$this->assertStringContainsString( 'class="custom wp-post-image"', $html );
+		$this->assertStringContainsString( 'srcset="', $html );
+		$this->assertSame( [], post_thumbnail_renders() );
+	}
+
+	/**
+	 * A featured image downsizes once on the content site, before any filter can stop it, and once on the media site.
+	 */
+	public function test_post_thumbnail_downsizes_once_on_each_site() {
+		list( $attachment_id ) = $this->create_media_image();
+		$post_id               = self::factory()->post->create();
+		$passes                = [];
+		$resizer               = static function ( $downsize, $id, $size ) use ( &$passes ) {
+			$passes[] = get_current_blog_id();
+
+			if ( ! wp_attachment_is_image( $id ) ) {
+				return false;
+			}
+
+			return [ 'https://resizer.example/' . get_current_blog_id() . '/' . $id . '/' . $size, 300, 225, true ];
+		};
+
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		add_filter( 'image_downsize', $resizer, 5, 3 );
+		$html = get_the_post_thumbnail( $post_id, 'medium' );
+		remove_filter( 'image_downsize', $resizer, 5 );
+
+		$this->assertStringContainsString( 'src="https://resizer.example/' . $this->media_site_id . '/' . $attachment_id . '/medium"', $html );
+		$this->assertSame( [ $this->content_site_id, $this->media_site_id ], $passes );
 	}
 
 	/**
@@ -357,36 +528,24 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Featured images in the main loop are loaded in one batch.
+	 * Featured images in the main loop are loaded from the media site in one batch.
 	 */
 	public function test_main_loop_featured_images_load_in_one_batch() {
-		$this->assertSame(
-			$this->count_main_loop_queries( 2 ),
-			$this->count_main_loop_queries( 5 ),
-			'The number of queries should not grow with the number of featured images.'
-		);
+		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_main_loop' ] );
 	}
 
 	/**
 	 * Featured images in a custom loop are loaded in one batch, even after core primed them on the local site.
 	 */
 	public function test_custom_loop_featured_images_load_in_one_batch() {
-		$this->assertSame(
-			$this->count_custom_loop_queries( 2 ),
-			$this->count_custom_loop_queries( 5 ),
-			'The number of queries should not grow with the number of featured images.'
-		);
+		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_custom_loop' ] );
 	}
 
 	/**
 	 * The public helper loads featured images for a list of posts in one batch.
 	 */
 	public function test_prime_post_thumbnail_caches_loads_posts_in_one_batch() {
-		$this->assertSame(
-			$this->count_primed_posts_queries( 2 ),
-			$this->count_primed_posts_queries( 5 ),
-			'The number of queries should not grow with the number of featured images.'
-		);
+		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_primed_posts' ] );
 	}
 
 	/**
@@ -482,85 +641,145 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Counts the queries made while rendering featured images in the main loop.
+	 * Asserts that rendering featured images loads them from the media site in one batch.
 	 *
-	 * @param int $count Number of posts.
-	 * @return int Number of queries.
+	 * Core checks each image with wp_attachment_is_image() on the content site before any filter runs, and doesn't
+	 * cache a post it can't find, so the content site gets at most one query per featured image.
+	 *
+	 * @param callable $render Renders featured images for a list of posts; see render_main_loop().
 	 */
-	private function count_main_loop_queries( $count ) {
+	private function assert_featured_images_load_in_one_batch( callable $render ) {
+		$two  = $this->count_featured_image_queries( $render, 2 );
+		$five = $this->count_featured_image_queries( $render, 5 );
+
+		$this->assertSame( $two['media'], $five['media'], 'Media site queries should not grow with the number of featured images.' );
+		$this->assertLessThanOrEqual( 3, $five['local'] - $two['local'], 'Each featured image costs at most one content site query.' );
+	}
+
+	/**
+	 * Counts the media site and content site queries made while rendering featured images.
+	 *
+	 * @param callable $render Renders featured images for a list of posts.
+	 * @param int      $count  Number of posts.
+	 * @return int[] Number of queries, keyed by site: media or local.
+	 */
+	private function count_featured_image_queries( callable $render, $count ) {
 		global $wpdb;
 
 		$post_ids = $this->create_posts_with_media_thumbnails( $count );
+		$prefixes = [
+			'media' => $wpdb->get_blog_prefix( $this->media_site_id ),
+			'local' => $wpdb->get_blog_prefix( $this->content_site_id ),
+		];
+		$queries  = [
+			'media' => 0,
+			'local' => 0,
+		];
+		$logger   = static function ( $query ) use ( $prefixes, &$queries ) {
+			foreach ( $prefixes as $site => $prefix ) {
+				if ( preg_match( '/\b' . preg_quote( $prefix, '/' ) . '[a-z_]+\b/', $query ) ) {
+					++$queries[ $site ];
+				}
+			}
 
+			return $query;
+		};
+		$measure  = static function ( callable $callback ) use ( $logger ) {
+			add_filter( 'query', $logger );
+			try {
+				return $callback();
+			} finally {
+				remove_filter( 'query', $logger );
+			}
+		};
+
+		$html = $render( $post_ids, $measure );
+
+		$this->assertSame( $count, substr_count( $html, 'alt="Alt ' ) );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+
+		return $queries;
+	}
+
+	/**
+	 * Renders featured images in the main loop.
+	 *
+	 * @param int[]    $post_ids Post IDs.
+	 * @param callable $measure  Runs a callback while counting queries.
+	 * @return string Rendered HTML.
+	 */
+	private function render_main_loop( array $post_ids, callable $measure ) {
 		// phpcs:disable WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate the main query.
 		$GLOBALS['wp_the_query'] = new WP_Query( $this->get_query_args( $post_ids ) );
 		$GLOBALS['wp_query']     = $GLOBALS['wp_the_query'];
 		// phpcs:enable
 
-		$html    = '';
-		$queries = $wpdb->num_queries;
-		while ( have_posts() ) {
-			the_post();
-			$html .= get_the_post_thumbnail( null, 'medium' );
-		}
-		$queries = $wpdb->num_queries - $queries;
+		$html = $measure(
+			static function () {
+				$html = '';
+				while ( have_posts() ) {
+					the_post();
+					$html .= get_the_post_thumbnail( null, 'medium' );
+				}
+
+				return $html;
+			}
+		);
 		wp_reset_postdata();
 
-		$this->assertSame( $count, substr_count( $html, 'alt="Alt ' ) );
-
-		return $queries;
+		return $html;
 	}
 
 	/**
-	 * Counts the queries made while rendering featured images in a custom loop.
+	 * Renders featured images in a custom loop that core primed on the local site, as blocks do.
 	 *
-	 * @param int $count Number of posts.
-	 * @return int Number of queries.
+	 * @param int[]    $post_ids Post IDs.
+	 * @param callable $measure  Runs a callback while counting queries.
+	 * @return string Rendered HTML.
 	 */
-	private function count_custom_loop_queries( $count ) {
-		global $wpdb;
+	private function render_custom_loop( array $post_ids, callable $measure ) {
+		$query = new WP_Query( $this->get_query_args( $post_ids ) );
 
-		$query = new WP_Query( $this->get_query_args( $this->create_posts_with_media_thumbnails( $count ) ) );
+		$html = $measure(
+			static function () use ( $query ) {
+				update_post_thumbnail_cache( $query );
 
-		// The Query Loop and Latest Posts blocks prime featured images on the local site before their loop.
-		update_post_thumbnail_cache( $query );
+				$html = '';
+				while ( $query->have_posts() ) {
+					$query->the_post();
+					$html .= get_the_post_thumbnail( null, 'medium' );
+				}
 
-		$html    = '';
-		$queries = $wpdb->num_queries;
-		while ( $query->have_posts() ) {
-			$query->the_post();
-			$html .= get_the_post_thumbnail( null, 'medium' );
-		}
-		$queries = $wpdb->num_queries - $queries;
+				return $html;
+			}
+		);
 		wp_reset_postdata();
 
-		$this->assertSame( $count, substr_count( $html, 'alt="Alt ' ) );
-
-		return $queries;
+		return $html;
 	}
 
 	/**
-	 * Counts the queries made while rendering featured images for posts primed with the public helper.
+	 * Renders featured images for posts primed with the public helper, outside a loop.
 	 *
-	 * @param int $count Number of posts.
-	 * @return int Number of queries.
+	 * @param int[]    $post_ids Post IDs.
+	 * @param callable $measure  Runs a callback while counting queries.
+	 * @return string Rendered HTML.
 	 */
-	private function count_primed_posts_queries( $count ) {
-		global $wpdb;
+	private function render_primed_posts( array $post_ids, callable $measure ) {
+		$posts = get_posts( $this->get_query_args( $post_ids ) );
 
-		$posts = get_posts( $this->get_query_args( $this->create_posts_with_media_thumbnails( $count ) ) );
+		return $measure(
+			static function () use ( $posts ) {
+				prime_post_thumbnail_caches( $posts );
 
-		$html    = '';
-		$queries = $wpdb->num_queries;
-		prime_post_thumbnail_caches( $posts );
-		foreach ( $posts as $post ) {
-			$html .= get_the_post_thumbnail( $post, 'medium' );
-		}
-		$queries = $wpdb->num_queries - $queries;
+				$html = '';
+				foreach ( $posts as $post ) {
+					$html .= get_the_post_thumbnail( $post, 'medium' );
+				}
 
-		$this->assertSame( $count, substr_count( $html, 'alt="Alt ' ) );
-
-		return $queries;
+				return $html;
+			}
+		);
 	}
 
 	/**
