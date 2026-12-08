@@ -24,16 +24,52 @@ function get_cross_site_media_origin(): int {
 }
 
 /**
+ * Checks whether WordPress is cleaning up a failed image upload for its uploader.
+ *
+ * @param int $attachment_id The attachment ID on the media site.
+ * @param int $user_id       The user ID.
+ * @return bool Whether this attachment is eligible for cleanup.
+ */
+function is_failed_image_upload_cleanup( int $attachment_id, int $user_id ): bool {
+	if ( ! doing_action( 'wp_ajax_media-create-image-subsizes' ) || ! wp_doing_ajax() ) {
+		return false;
+	}
+
+	if ( $attachment_id < 1 || ! $user_id || get_current_user_id() !== $user_id ) {
+		return false;
+	}
+
+	// Core verifies the media-form nonce before checking the delete capability.
+	// phpcs:disable WordPress.Security.NonceVerification.Missing
+	if ( empty( $_POST['_wp_upload_failed_cleanup'] ) || ! is_numeric( $_POST['attachment_id'] ?? null ) || $attachment_id !== (int) $_POST['attachment_id'] ) {
+		return false;
+	}
+	// phpcs:enable WordPress.Security.NonceVerification.Missing
+
+	$attachment = get_post( $attachment_id );
+	if ( ! $attachment || 'attachment' !== $attachment->post_type || $user_id !== (int) $attachment->post_author ) {
+		return false;
+	}
+
+	// Match the ten-minute window in wp_ajax_media_create_image_subsizes().
+	$uploaded_at = strtotime( $attachment->post_date_gmt . ' UTC' );
+	$age         = time() - $uploaded_at;
+
+	return false !== $uploaded_at && $age >= 0 && $age < 10 * MINUTE_IN_SECONDS && wp_attachment_is_image( $attachment );
+}
+
+/**
  * Checks whether the deletion policy permits removing a shared attachment from another site.
  *
  * Returns false if a policy callback re-enters this check.
  *
- * @param int $attachment_id The attachment ID on the media site.
- * @param int $user_id       The user ID.
- * @param int $origin_site_id The originating site ID.
+ * @param int  $attachment_id        The attachment ID on the media site.
+ * @param int  $user_id              The user ID.
+ * @param int  $origin_site_id       The originating site ID.
+ * @param bool $allow_upload_cleanup Whether to consider the failed-upload exception for permanent deletion.
  * @return bool Whether the cross-site deletion policy allows the operation.
  */
-function allows_cross_site_attachment_deletion( int $attachment_id, int $user_id, int $origin_site_id ): bool {
+function allows_cross_site_attachment_deletion( int $attachment_id, int $user_id, int $origin_site_id, bool $allow_upload_cleanup = false ): bool {
 	static $checking = false;
 
 	if ( $checking ) {
@@ -42,18 +78,20 @@ function allows_cross_site_attachment_deletion( int $attachment_id, int $user_id
 
 	$checking = true;
 	try {
+		$allowed = $allow_upload_cleanup && is_failed_image_upload_cleanup( $attachment_id, $user_id );
+
 		/**
 		 * Filters whether to allow deleting or trashing a shared attachment from another site.
 		 *
 		 * Runs in the media-site context. A capability check still requires the user's
 		 * WordPress deletion capabilities on the originating site.
 		 *
-		 * @param bool $allowed        Whether to allow removal. Default false.
+		 * @param bool $allowed        Whether to allow removal. Defaults to allowing failed-upload cleanup only.
 		 * @param int  $attachment_id  The attachment ID on the media site.
 		 * @param int  $user_id        The user being checked, or the current user for direct deletion. Zero when logged out.
 		 * @param int  $origin_site_id The originating site ID.
 		 */
-		return true === apply_filters( 'network-media-library/allow_delete', false, $attachment_id, $user_id, $origin_site_id );
+		return true === apply_filters( 'network-media-library/allow_delete', $allowed, $attachment_id, $user_id, $origin_site_id );
 	} finally {
 		$checking = false;
 	}
@@ -84,7 +122,7 @@ function allow_media_library_access( array $caps, string $cap, int $user_id, arr
 			return $caps;
 		}
 
-		if ( 'delete_post' === $cap && ! allows_cross_site_attachment_deletion( $attachment->ID, $user_id, $origin_site_id ) ) {
+		if ( 'delete_post' === $cap && ! allows_cross_site_attachment_deletion( $attachment->ID, $user_id, $origin_site_id, true ) ) {
 			return [ 'do_not_allow' ];
 		}
 
@@ -125,23 +163,27 @@ add_filter( 'map_meta_cap', __NAMESPACE__ . '\\allow_media_library_access', 10, 
 /**
  * Protects shared attachments when callers delete or trash without a capability check.
  *
- * @param WP_Post|false|null $result The result of an earlier filter, or null to proceed.
- * @param WP_Post            $post   The post being deleted or trashed.
+ * @param WP_Post|false|null $result       The result of an earlier filter, or null to proceed.
+ * @param WP_Post            $post         The post being deleted or trashed.
+ * @param bool               $force_delete Whether to bypass the Trash. Passed only by pre_delete_attachment.
  * @return WP_Post|false|null The deletion result, or null to proceed.
  */
-function protect_shared_attachment( $result, WP_Post $post ) {
+function protect_shared_attachment( $result, WP_Post $post, bool $force_delete = false ) {
 	if ( 'attachment' !== $post->post_type ) {
 		return $result;
 	}
 
 	$origin_site_id = get_cross_site_media_origin();
-	if ( $origin_site_id && ! allows_cross_site_attachment_deletion( $post->ID, get_current_user_id(), $origin_site_id ) ) {
-		return false;
+	if ( ! $origin_site_id ) {
+		return $result;
 	}
 
-	return $result;
+	// Require the normal delete capability for cleanup even when a caller skips the check.
+	$allow_upload_cleanup = $force_delete && doing_action( 'wp_ajax_media-create-image-subsizes' ) && current_user_can( 'delete_post', $post->ID );
+
+	return allows_cross_site_attachment_deletion( $post->ID, get_current_user_id(), $origin_site_id, $allow_upload_cleanup ) ? $result : false;
 }
-add_filter( 'pre_delete_attachment', __NAMESPACE__ . '\\protect_shared_attachment', 0, 2 );
+add_filter( 'pre_delete_attachment', __NAMESPACE__ . '\\protect_shared_attachment', 0, 3 );
 add_filter( 'pre_trash_post', __NAMESPACE__ . '\\protect_shared_attachment', 0, 2 );
 
 /**
