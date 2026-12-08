@@ -513,9 +513,6 @@ function filter_post_gallery( string $output, $attr, int $instance ): string { /
 	return '' === $gallery ? ' ' : $gallery;
 }
 add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
-	}
-}
-add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
 
 /**
  * Warms shared image caches in one trip before core filters the content's image tags.
@@ -633,11 +630,19 @@ function filter_get_custom_logo( $html, $blog_id ) {
 		$custom_logo_id = (int) get_theme_mod( 'custom_logo' );
 
 		// This checks the site whose logo it is, so it also works when a media site request renders another site's logo.
-		if ( get_site_id() === get_current_blog_id() || ! is_media_site_attachment( $custom_logo_id ) || ! attachment_is_image( $custom_logo_id ) ) {
+		if ( get_site_id() === get_current_blog_id() || ! is_media_site_attachment( $custom_logo_id ) ) {
 			return $html;
 		}
 
-		return get_custom_logo_html( $custom_logo_id, $blog_id );
+		$logo = attachment_is_image( $custom_logo_id ) ? get_custom_logo_html( $custom_logo_id, $blog_id ) : '';
+		if ( '' === $logo && is_customize_preview() ) {
+			return sprintf(
+				'<a href="%1$s" class="custom-logo-link" style="display:none;"><img class="custom-logo" alt="" /></a>',
+				esc_url( home_url( '/' ) )
+			);
+		}
+
+		return $logo;
 	};
 
 	if ( ! empty( $blog_id ) && get_current_blog_id() !== (int) $blog_id ) {

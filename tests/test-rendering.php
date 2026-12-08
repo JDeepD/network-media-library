@@ -1810,6 +1810,57 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * A PDF ID must not display a local image with the same ID.
+	 */
+	public function test_non_image_custom_logo_does_not_use_colliding_local_image() {
+		$id = $this->create_media_document();
+		$this->assertSame(
+			$id,
+			self::factory()->attachment->create(
+				[
+					'import_id'      => $id,
+					'post_mime_type' => 'image/jpeg',
+					'file'           => 'local-logo.jpg',
+				]
+			)
+		);
+		set_theme_mod( 'custom_logo', $id );
+
+		// Isolate the logo filter from the image-source filter's own collision handling.
+		$source_filter = 'Network_Media_Library\\filter_wp_get_attachment_image_src';
+		remove_filter( 'wp_get_attachment_image_src', $source_filter, 999 );
+		try {
+			$this->assertSame( '', get_custom_logo() );
+		} finally {
+			add_filter( 'wp_get_attachment_image_src', $source_filter, 999, 4 );
+		}
+	}
+
+	/**
+	 * An unusable shared logo keeps the preview target in the Customizer.
+	 */
+	public function test_unusable_shared_logo_keeps_customizer_placeholder() {
+		require_once ABSPATH . WPINC . '/class-wp-customize-manager.php';
+		$manager = $GLOBALS['wp_customize'] ?? null;
+		$preview = new \WP_Customize_Manager();
+		// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate the Customizer preview.
+		$GLOBALS['wp_customize'] = $preview;
+		list( $id )              = $this->create_media_image();
+		set_theme_mod( 'custom_logo', $id );
+		add_filter( 'wp_get_attachment_image', '__return_empty_string' );
+		$preview->start_previewing_theme();
+
+		try {
+			$this->assertStringContainsString( 'style="display:none;"', get_custom_logo() );
+		} finally {
+			$preview->stop_previewing_theme();
+			remove_filter( 'wp_get_attachment_image', '__return_empty_string' );
+			// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the preview fixture.
+			$GLOBALS['wp_customize'] = $manager;
+		}
+	}
+
+	/**
 	 * Asserts that rendering featured images loads them from the media site in one batch.
 	 *
 	 * Core can query the content site for a missing attachment twice and for its metadata once.
