@@ -164,7 +164,8 @@ add_filter( 'wp_get_attachment_image_src', __NAMESPACE__ . '\filter_wp_get_attac
  * `wp_get_attachment_image` filter, inside a callback that restores the site even when a callback throws. Everything
  * else, including the post lookups and the callbacks on both actions, runs on the current site.
  *
- * Before the first featured image of a running loop renders, the loop's featured images load in one batch.
+ * Before the first featured image of a running loop renders, the featured images of the loops running on the site
+ * load in one batch.
  *
  * @param int          $post_id      The post ID.
  * @param int          $thumbnail_id The post thumbnail ID.
@@ -175,9 +176,7 @@ function begin_post_thumbnail( $post_id, $thumbnail_id, $size ) { // phpcs:ignor
 		return;
 	}
 
-	foreach ( get_running_loops() as $query ) {
-		prime_post_thumbnail_caches( $query );
-	}
+	prime_query_thumbnail_caches( get_running_loops() );
 
 	$renders = post_thumbnail_renders();
 	$depth   = get_hook_depth();
@@ -450,20 +449,60 @@ function get_running_loops(): array {
  * @param WP_Query|WP_Post[]|int[] $posts A query, or posts or post IDs on the current site.
  */
 function prime_post_thumbnail_caches( $posts ) {
-	$query = null;
-
 	if ( $posts instanceof WP_Query ) {
-		if ( ! empty( $posts->network_media_library_thumbnails_cached ) ) {
-			return;
-		}
+		prime_query_thumbnail_caches( [ $posts ] );
+	} else {
+		load_post_thumbnails( get_post_ids( (array) $posts ) );
+	}
+}
 
-		$query = $posts;
-		$posts = $query->posts;
+/**
+ * Loads the featured images of the posts of several queries in one batch.
+ *
+ * A query remembers the posts whose featured images it loaded, so it loads again only when it runs again with other
+ * posts.
+ *
+ * @param WP_Query[] $queries Queries on the current site.
+ */
+function prime_query_thumbnail_caches( array $queries ) {
+	$post_ids = [];
+	$loaded   = [];
+
+	foreach ( $queries as $query ) {
+		$query_post_ids = get_post_ids( (array) $query->posts );
+		$new_post_ids   = array_diff( $query_post_ids, (array) ( $query->network_media_library_thumbnail_post_ids ?? [] ) );
+
+		if ( $new_post_ids ) {
+			$post_ids = array_merge( $post_ids, $new_post_ids );
+			$loaded[] = [ $query, $query_post_ids ];
+		}
 	}
 
+	if ( ! $post_ids ) {
+		return;
+	}
+
+	load_post_thumbnails( array_values( array_unique( $post_ids ) ) );
+
+	foreach ( $loaded as list( $query, $query_post_ids ) ) {
+		// Core primes featured images on the current site unless this is set. Blocks run update_post_thumbnail_cache()
+		// on the current site before their loop, which sets it too.
+		$query->thumbnails_cached = true;
+
+		$query->network_media_library_thumbnail_post_ids = $query_post_ids;
+	}
+}
+
+/**
+ * Returns the IDs of a list of posts.
+ *
+ * @param WP_Post[]|int[] $posts Posts or post IDs.
+ * @return int[] Post IDs.
+ */
+function get_post_ids( array $posts ): array {
 	$post_ids = [];
 
-	foreach ( (array) $posts as $post ) {
+	foreach ( $posts as $post ) {
 		if ( is_object( $post ) && isset( $post->ID ) ) {
 			$post_ids[] = (int) $post->ID;
 		} elseif ( is_numeric( $post ) ) {
@@ -471,6 +510,15 @@ function prime_post_thumbnail_caches( $posts ) {
 		}
 	}
 
+	return $post_ids;
+}
+
+/**
+ * Loads posts and their featured images, from the media site for media site attachments, with one switch.
+ *
+ * @param int[] $post_ids Post IDs on the current site.
+ */
+function load_post_thumbnails( array $post_ids ) {
 	_prime_post_caches( $post_ids, false, true );
 
 	$local_ids  = [];
@@ -501,14 +549,6 @@ function prime_post_thumbnail_caches( $posts ) {
 				_prime_post_caches( array_unique( $media_ids ), false, true );
 			}
 		);
-	}
-
-	if ( $query ) {
-		// Core primes featured images on the current site unless this is set.
-		$query->thumbnails_cached = true;
-
-		// Blocks run update_post_thumbnail_cache() on the current site before their loop, which sets the flag above.
-		$query->network_media_library_thumbnails_cached = true;
 	}
 }
 

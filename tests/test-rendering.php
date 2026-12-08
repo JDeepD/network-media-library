@@ -906,6 +906,49 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Featured images in a loop are loaded in one batch after its query runs again with other posts.
+	 */
+	public function test_loop_featured_images_load_in_one_batch_after_the_query_runs_again() {
+		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_loop_after_query_runs_again' ] );
+	}
+
+	/**
+	 * Featured images of two loops running on one site load in one batch.
+	 */
+	public function test_running_loops_on_one_site_load_featured_images_in_one_batch() {
+		$outer          = new WP_Query( $this->get_query_args( $this->create_posts_with_media_thumbnails( 2 ) ) );
+		$inner          = new WP_Query( $this->get_query_args( $this->create_posts_with_media_thumbnails( 2 ) ) );
+		$media_site_id  = $this->media_site_id;
+		$media_switches = 0;
+		$count          = static function ( $new_site_id, $old_site_id, $context ) use ( $media_site_id, &$media_switches ) {
+			if ( 'switch' === $context && $media_site_id === (int) $new_site_id ) {
+				++$media_switches;
+			}
+		};
+
+		add_action( 'switch_blog', $count, 10, 3 );
+		$html = '';
+		while ( $outer->have_posts() ) {
+			$outer->the_post();
+
+			if ( 0 === $outer->current_post ) {
+				while ( $inner->have_posts() ) {
+					$inner->the_post();
+					$html .= get_the_post_thumbnail( null, 'medium' );
+				}
+				$outer->reset_postdata();
+			}
+
+			$html .= get_the_post_thumbnail( null, 'medium' );
+		}
+		wp_reset_postdata();
+		remove_action( 'switch_blog', $count );
+
+		$this->assertSame( 4, substr_count( $html, 'alt="Alt ' ) );
+		$this->assertSame( 5, $media_switches, 'One switch loads both loops, then each featured image renders with one switch.' );
+	}
+
+	/**
 	 * A running loop is loaded only for featured images rendered on the site it runs on.
 	 */
 	public function test_running_loop_loads_only_on_its_own_site() {
@@ -925,9 +968,9 @@ class Test_Rendering extends Multisite_Test_Case {
 			}
 		);
 
-		$primed_elsewhere = ! empty( $query->network_media_library_thumbnails_cached );
+		$primed_elsewhere = ! empty( $query->network_media_library_thumbnail_post_ids );
 		get_the_post_thumbnail( null, 'medium' );
-		$primed_here = ! empty( $query->network_media_library_thumbnails_cached );
+		$primed_here = ! empty( $query->network_media_library_thumbnail_post_ids );
 
 		while ( $query->have_posts() ) {
 			$query->the_post();
@@ -1214,6 +1257,39 @@ class Test_Rendering extends Multisite_Test_Case {
 						$outer->reset_postdata();
 					}
 
+					$html .= get_the_post_thumbnail( null, 'medium' );
+				}
+
+				return $html;
+			}
+		);
+		wp_reset_postdata();
+
+		return $html;
+	}
+
+	/**
+	 * Renders featured images in a loop whose query ran and rendered other posts before.
+	 *
+	 * @param int[]    $post_ids Post IDs.
+	 * @param callable $measure  Runs a callback while counting queries.
+	 * @return string Rendered HTML.
+	 */
+	private function render_loop_after_query_runs_again( array $post_ids, callable $measure ) {
+		$query = new WP_Query( $this->get_query_args( $this->create_posts_with_media_thumbnails( 2 ) ) );
+
+		while ( $query->have_posts() ) {
+			$query->the_post();
+			get_the_post_thumbnail( null, 'medium' );
+		}
+
+		$query->query( $this->get_query_args( $post_ids ) );
+
+		$html = $measure(
+			static function () use ( $query ) {
+				$html = '';
+				while ( $query->have_posts() ) {
+					$query->the_post();
 					$html .= get_the_post_thumbnail( null, 'medium' );
 				}
 
