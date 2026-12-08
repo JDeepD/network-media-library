@@ -35,9 +35,9 @@ For custom integrations, filter `network-media-library/ajax_actions` to change t
 
 Use the media library on the sites on your network just as you would normally. All media will be transparently stored on and served from the chosen central media library site.
 
-By default, shared attachments can be trashed or permanently deleted only from requests that start on the central media site. Routes that check capabilities use the user's normal permissions on that site.
+By default, shared attachments can be trashed or permanently deleted from requests that start on the central media site, using the user's normal permissions on that site. From a content site, WordPress can also clean up the uploader's own failed image upload during the sub-size retry request if the attachment is less than ten minutes old and the uploader has delete permission on the content site.
 
-The `network-media-library/allow_delete` filter lets you opt in to deletion from another site. It runs on the media site and receives the current decision (initially `false`), the attachment ID, the user ID, and the originating site ID. Return `true` only for the attachments, users, and sites you intend to allow. WordPress still applies the originating site's deletion capabilities on routes that check them. Direct PHP deletion calls may rely on the filter alone.
+The `network-media-library/allow_delete` filter lets you override the deletion policy from another site. It runs on the media site and receives the current decision, the attachment ID, the user ID, and the originating site ID. Return `true` only for the attachments, users, and sites you intend to allow. WordPress still applies the originating site's deletion capabilities on routes that check them. Direct PHP deletion calls may rely on the filter alone.
 
 Using `__return_true` allows every content-site Editor to delete any shared file. A deletion removes the shared copy for all sites that use it.
 

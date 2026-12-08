@@ -215,7 +215,13 @@ class Test_Capabilities extends Multisite_Test_Case {
 
 		$attachment_id = with_media_site(
 			static function () use ( $user_id ) {
-				return self::factory()->attachment->create( [ 'post_author' => $user_id ] );
+				return self::factory()->attachment->create(
+					[
+						'post_author'    => $user_id,
+						'post_mime_type' => 'image/jpeg',
+						'file'           => 'recent-upload.jpg',
+					]
+				);
 			}
 		);
 
@@ -238,6 +244,169 @@ class Test_Capabilities extends Multisite_Test_Case {
 				$this->assertNotNull( get_post( $attachment_id ) );
 			}
 		);
+	}
+
+	/**
+	 * Core's failed-subsize retry deletes only images eligible for cleanup.
+	 *
+	 * @dataProvider data_failed_image_upload_cleanup
+	 * @param array $options Request and attachment overrides for the test case.
+	 * @param bool  $deleted Whether the attachment should be permanently removed.
+	 */
+	public function test_failed_image_upload_cleanup( array $options, bool $deleted ) {
+		require_once ABSPATH . 'wp-admin/includes/ajax-actions.php';
+		require_once ABSPATH . 'wp-admin/includes/image.php';
+
+		$user_id = self::factory()->user->create( [ 'role' => $options['role'] ?? 'author' ] );
+		wp_set_current_user( $user_id );
+
+		if ( ! empty( $options['deny_delete'] ) ) {
+			wp_get_current_user()->add_cap( 'delete_posts', false );
+			$this->assertTrue( current_user_can( 'upload_files' ) );
+		}
+
+		$author_id = empty( $options['different_author'] ) ? $user_id : self::factory()->user->create();
+
+		if ( ! empty( $options['media_site_request'] ) ) {
+			add_filter(
+				'network-media-library/site_id',
+				function () {
+					return $this->content_site_id;
+				},
+				20
+			);
+		}
+
+		list( $attachment_id, $file ) = with_media_site(
+			function () use ( $author_id, $options ) {
+				$date = gmdate( 'Y-m-d H:i:s', time() - ( $options['age'] ?? MINUTE_IN_SECONDS ) );
+				// A readable file with no valid image data leaves sub-size generation incomplete.
+				$upload = wp_upload_bits( 'failed-upload.jpg', null, str_repeat( 'Incomplete image data. ', 8 ) );
+				$this->assertFalse( $upload['error'] );
+
+				$id = self::factory()->attachment->create(
+					[
+						'post_author'    => $author_id,
+						'post_date'      => get_date_from_gmt( $date ),
+						'post_date_gmt'  => $date,
+						'post_mime_type' => $options['mime_type'] ?? 'image/jpeg',
+						'file'           => $upload['file'],
+					]
+				);
+
+				return [ $id, $upload['file'] ];
+			}
+		);
+		$this->assertIsInt( $attachment_id );
+
+		$action     = $options['action'] ?? 'media-create-image-subsizes';
+		$can_delete = null;
+		add_action(
+			'wp_ajax_' . $action,
+			function () use ( $attachment_id, $options, &$can_delete ) {
+				$can_delete = current_user_can( 'delete_post', $attachment_id );
+
+				if ( ! empty( $options['deny_delete'] ) ) {
+					$this->assertFalse( wp_delete_attachment( $attachment_id, true ) );
+				}
+
+				if ( $can_delete && empty( $options['media_site_request'] ) ) {
+					$other_id = self::factory()->attachment->create(
+						[
+							'post_author'    => get_current_user_id(),
+							'post_mime_type' => 'image/jpeg',
+							'file'           => 'another-recent-upload.jpg',
+						]
+					);
+					$this->assertFalse( current_user_can( 'delete_post', $other_id ) );
+					$this->assertFalse( wp_delete_attachment( $other_id, true ) );
+					$this->assertFalse( wp_trash_post( $attachment_id ) );
+				}
+			},
+			1
+		);
+		add_action( 'wp_ajax_media-create-image-subsizes', 'wp_ajax_media_create_image_subsizes', 1 );
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		add_filter( 'wp_die_ajax_handler', [ $this, 'get_wp_die_handler' ] );
+
+		// phpcs:disable WordPress.Security.NonceVerification -- Set up the simulated request and save the previous globals.
+		$original_post    = $_POST;
+		$original_request = $_REQUEST;
+		$_POST            = [
+			'action'        => $action,
+			'_wpnonce'      => wp_create_nonce( 'media-form' ),
+			'attachment_id' => (string) $attachment_id,
+		];
+		if ( empty( $options['without_cleanup'] ) ) {
+			$_POST['_wp_upload_failed_cleanup'] = 'true';
+		}
+		$_REQUEST = $_POST;
+		// phpcs:enable WordPress.Security.NonceVerification
+
+		ob_start();
+		try {
+			do_action( 'wp_ajax_' . $action );
+		} catch ( \WPDieException $exception ) {
+			$this->assertSame( '', $exception->getMessage() );
+		} finally {
+			$response = json_decode( ob_get_clean(), true );
+			$removed  = ! file_exists( $file );
+			if ( ! $removed ) {
+				wp_delete_file( $file );
+			}
+			if ( ms_is_switched() ) {
+				restore_current_blog();
+			}
+			$_POST    = $original_post;
+			$_REQUEST = $original_request;
+		}
+
+		$this->assertSame(
+			$deleted,
+			with_media_site(
+				static function () use ( $attachment_id ) {
+					return null === get_post( $attachment_id );
+				}
+			),
+			'The failed-upload cleanup must permanently remove only an eligible attachment.'
+		);
+		$this->assertSame( $deleted, $removed );
+		$this->assertSame( $deleted, $can_delete );
+		if ( $deleted ) {
+			$this->assertSame( [ 'success' => true ], $response );
+		}
+	}
+
+	/**
+	 * Supplies failed-upload cleanup cases and expected outcomes.
+	 *
+	 * @return array Test cases.
+	 */
+	public static function data_failed_image_upload_cleanup(): array {
+		return [
+			'own recent image'          => [ [], true ],
+			'another author'            => [
+				[
+					'role'             => 'editor',
+					'different_author' => true,
+				],
+				false,
+			],
+			'ten minutes old'           => [ [ 'age' => 10 * MINUTE_IN_SECONDS ], false ],
+			'future dated'              => [ [ 'age' => -MINUTE_IN_SECONDS ], false ],
+			'no originating delete'     => [ [ 'deny_delete' => true ], false ],
+			'regular subsize retry'     => [ [ 'without_cleanup' => true ], false ],
+			'different AJAX action'     => [ [ 'action' => 'query-attachments' ], false ],
+			'non-image attachment'      => [ [ 'mime_type' => 'application/pdf' ], false ],
+			'request on the media site' => [
+				[
+					'role'               => 'editor',
+					'different_author'   => true,
+					'media_site_request' => true,
+				],
+				true,
+			],
+		];
 	}
 
 	/**
