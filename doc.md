@@ -72,7 +72,6 @@ The plugin works with built-in WordPress media features: uploading, cropping, in
 Explicitly supported plugins:
 
 * [Advanced Custom Fields](https://wordpress.org/plugins/advanced-custom-fields/)
-* [MultilingualPress](https://multilingualpress.org/)
 * [Regenerate Thumbnails](https://wordpress.org/plugins/regenerate-thumbnails/)
 * [WP User Avatars](https://wordpress.org/plugins/wp-user-avatars/)
 
