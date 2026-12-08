@@ -23,6 +23,8 @@ if ( ! is_readable( $tests_dir . '/includes/functions.php' ) ) {
 
 define( 'WP_TESTS_PHPUNIT_POLYFILLS_PATH', dirname( __DIR__ ) . '/vendor/yoast/phpunit-polyfills' );
 
+define( 'MEDIA_TRASH', '1' === getenv( 'NML_MEDIA_TRASH' ) );
+
 require_once $tests_dir . '/includes/functions.php';
 
 tests_add_filter(

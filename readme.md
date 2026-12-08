@@ -72,7 +72,11 @@ Known limits:
 
 Use the media library on the sites on your network just as you would normally. All media will be transparently stored on and served from the chosen central media library site.
 
-Attachments can be deleted only from within the admin area of the central media library.
+By default, shared attachments can be trashed or permanently deleted only from requests that start on the central media site. Routes that check capabilities use the user's normal permissions on that site.
+
+The `network-media-library/allow_delete` filter lets you opt in to deletion from another site. It runs on the media site and receives the current decision (initially `false`), the attachment ID, the user ID, and the originating site ID. Return `true` only for the attachments, users, and sites you intend to allow. WordPress still applies the originating site's deletion capabilities on routes that check them. Direct PHP deletion calls may rely on the filter alone.
+
+Using `__return_true` allows every content-site Editor to delete any shared file. A deletion removes the shared copy for all sites that use it.
 
 ## Compatibility
 
@@ -98,6 +102,18 @@ The following plugins and libraries have been tested and confirmed as compatible
 * [User Profile Picture](https://wordpress.org/plugins/metronet-profile-picture/)
 
 I plan to fully test (and add support if necessary) many other plugins and libraries, including CMB2, Fieldmanager, and many gallery and media management plugins. Stay tuned for updates!
+
+## Image sizes
+
+On non-media sites, the core image-size options (`thumbnail_*`, `medium_*`, `medium_large_*`, and `large_*` width, height, and crop) are read-only and always resolve to the central media library site's values, including when a media-site request calls `switch_to_blog()` to a content site. On **Settings → Media**, those inputs are disabled and excluded from saved options.
+
+Direct writes such as `update_option()` or `wp option update` on a content site write to that site's own options table and appear to succeed, but subsequent reads (`get_option()`, `wp_get_registered_image_subsizes()`) keep returning the media site's value. Change core image sizes on the central media library site instead. Theme- and plugin-registered sizes added with `add_image_size()` are configured per request and are not affected.
+
+## Media screen on non-media sites
+
+The Media screen lists the central library in both grid and list mode. On non-media sites, list mode shows "Uploaded to" without Attach or Detach links, hides Empty Trash, and refuses core's delete, trash, untrash, attach, and detach requests with a 403, because `upload.php` processes those on the local site before it lists media-site attachments. Bulk actions that other plugins add to `upload.php` are not blocked and also run on the local site with media-site attachment IDs; disable them on non-media sites or make them switch to the media site.
+
+The media modal's month filter is cached on the media site and refreshed when an attachment is added, deleted, trashed, untrashed, or changes date, status, or MIME type through the usual WordPress functions. Code that changes attachments with direct database queries (including core's `set_post_type()`) does not refresh it; call `wp_cache_set_last_changed( 'network-media-library' )` on the media site afterwards.
 
 ## Development
 
