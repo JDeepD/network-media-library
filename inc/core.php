@@ -57,9 +57,97 @@ function get_site_id(): int {
  * @return mixed The value of the `$value` parameter.
  */
 function switch_to_media_site( $value = null ) {
-	switch_to_blog( get_site_id() );
+	if ( get_current_blog_id() !== get_site_id() ) {
+		switch_to_blog( get_site_id() );
+	}
 
 	return $value;
+}
+
+/**
+ * Switches to the network media library site and guarantees restoration on `wp_die()` or `shutdown`.
+ *
+ * If the caller restores the switch manually with `restore_current_blog()`, the pending
+ * restoration hooks and optional `$on_restore` callback are cleaned up immediately.
+ *
+ * @param callable|null $on_restore Optional cleanup callback invoked while still in the media-site context before restoring.
+ * @return bool True if a switch was performed, false if already on the media site.
+ */
+function switch_to_media_site_until_shutdown( ?callable $on_restore = null ): bool {
+	if ( get_current_blog_id() === get_site_id() ) {
+		return false;
+	}
+
+	switch_to_blog( get_site_id() );
+
+	$depth     = count( $GLOBALS['_wp_switched_stack'] ?? [] );
+	$active    = true;
+	$on_switch = null;
+	$wrap_die  = null;
+	$on_exit   = null;
+	$die_hooks = [ 'wp_die_ajax_handler', 'wp_die_handler', 'wp_die_json_handler' ];
+
+	$cleanup = static function () use ( &$active, &$on_switch, &$wrap_die, &$on_exit, $die_hooks, $on_restore ): void {
+		if ( ! $active ) {
+			return;
+		}
+
+		$active = false;
+		remove_action( 'switch_blog', $on_switch, 9 );
+		remove_action( 'shutdown', $on_exit, PHP_INT_MIN );
+		foreach ( $die_hooks as $hook ) {
+			remove_filter( $hook, $wrap_die, PHP_INT_MAX );
+		}
+
+		if ( null !== $on_restore ) {
+			$on_restore();
+		}
+	};
+
+	$on_exit = static function () use ( &$active, $depth, $cleanup ): void {
+		if ( ! $active ) {
+			return;
+		}
+
+		$stack_depth = count( $GLOBALS['_wp_switched_stack'] ?? [] );
+		while ( $stack_depth > $depth ) {
+			restore_current_blog();
+			--$stack_depth;
+		}
+
+		$cleanup();
+
+		if ( count( $GLOBALS['_wp_switched_stack'] ?? [] ) === $depth ) {
+			restore_current_blog();
+		}
+	};
+
+	$on_switch = static function ( $new_blog_id, $prev_blog_id, $context = '' ) use ( $depth, $cleanup ): void { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve switch_blog signature.
+		if ( 'restore' === $context && count( $GLOBALS['_wp_switched_stack'] ?? [] ) < $depth ) {
+			$cleanup();
+		}
+	};
+
+	$wrap_die = static function ( $handler ) use ( $on_exit ) {
+		if ( ! is_callable( $handler ) ) {
+			return $handler;
+		}
+
+		return static function ( ...$args ) use ( $handler, $on_exit ) {
+			$on_exit();
+
+			return $handler( ...$args );
+		};
+	};
+
+	// Priority 9 runs before ACF's switch_blog listener (priority 10) swaps per-site stores.
+	add_action( 'switch_blog', $on_switch, 9, 3 );
+	add_action( 'shutdown', $on_exit, PHP_INT_MIN );
+	foreach ( $die_hooks as $hook ) {
+		add_filter( $hook, $wrap_die, PHP_INT_MAX );
+	}
+
+	return true;
 }
 
 /**
@@ -70,6 +158,11 @@ function switch_to_media_site( $value = null ) {
  * @return mixed The callback result.
  */
 function with_blog( $site_id, callable $callback ) {
+	$site_id = (int) $site_id;
+	if ( ! $site_id || get_current_blog_id() === $site_id ) {
+		return $callback();
+	}
+
 	try {
 		switch_to_blog( $site_id );
 

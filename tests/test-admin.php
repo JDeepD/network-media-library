@@ -29,7 +29,7 @@ class Test_Admin extends Multisite_Test_Case {
 	 * The image subsize retry AJAX action switches to the media site.
 	 */
 	public function test_media_create_image_subsizes_ajax_action_switches_to_media_site() {
-		$this->assertSame( 0, has_action( 'wp_ajax_media-create-image-subsizes', 'Network_Media_Library\\switch_to_media_site' ) );
+		$this->assertSame( 0, has_action( 'wp_ajax_media-create-image-subsizes', 'Network_Media_Library\\switch_ajax_to_media_site' ) );
 
 		do_action( 'wp_ajax_media-create-image-subsizes' );
 
@@ -46,10 +46,13 @@ class Test_Admin extends Multisite_Test_Case {
 	 * The AJAX list is customizable after the mu-plugin has loaded.
 	 */
 	public function test_late_ajax_filter_and_header_crop_registration() {
-		$callback = 'Network_Media_Library\\switch_to_media_site';
+		$callback = 'Network_Media_Library\\switch_ajax_to_media_site';
 
 		$this->assertSame( 0, has_action( 'wp_ajax_nml-test-extension', $callback ) );
 		$this->assertSame( 0, has_action( 'wp_ajax_custom-header-crop', $callback ) );
+		$this->assertSame( 0, has_action( 'wp_ajax_custom-header-add', $callback ) );
+		$this->assertSame( 0, has_action( 'wp_ajax_custom-header-remove', $callback ) );
+		$this->assertSame( 0, has_action( 'wp_ajax_custom-background-add', $callback ) );
 		$this->assertFalse( has_action( 'wp_ajax_assign_wp_user_avatars_media', $callback ) );
 	}
 
@@ -157,7 +160,7 @@ class Test_Admin extends Multisite_Test_Case {
 
 		foreach ( $unsupported_actions as $action ) {
 			$this->assertFalse(
-				has_action( 'wp_ajax_' . $action, 'Network_Media_Library\\switch_to_media_site' ),
+				has_action( 'wp_ajax_' . $action, 'Network_Media_Library\\switch_ajax_to_media_site' ),
 				sprintf( 'AJAX action "%s" should not use a plain media-site switch.', $action )
 			);
 		}

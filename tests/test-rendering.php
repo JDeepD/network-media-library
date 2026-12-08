@@ -1636,7 +1636,7 @@ class Test_Rendering extends Multisite_Test_Case {
 		remove_action( 'switch_blog', $count );
 
 		$this->assertSame( 4, substr_count( $html, 'alt="Alt ' ) );
-		$this->assertSame( 13, $media_switches, 'One switch loads both loops, plus three switches per featured image.' );
+		$this->assertSame( 9, $media_switches, 'One switch loads both loops, plus two switches per featured image.' );
 	}
 
 	/**
@@ -1828,11 +1828,11 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		// Isolate the logo filter from the image-source filter's own collision handling.
 		$source_filter = 'Network_Media_Library\\filter_wp_get_attachment_image_src';
-		remove_filter( 'wp_get_attachment_image_src', $source_filter, 999 );
+		remove_filter( 'wp_get_attachment_image_src', $source_filter, PHP_INT_MAX );
 		try {
 			$this->assertSame( '', get_custom_logo() );
 		} finally {
-			add_filter( 'wp_get_attachment_image_src', $source_filter, 999, 4 );
+			add_filter( 'wp_get_attachment_image_src', $source_filter, PHP_INT_MAX, 4 );
 		}
 	}
 

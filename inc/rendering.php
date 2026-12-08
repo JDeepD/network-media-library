@@ -9,10 +9,14 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+use WeakReference;
 use WP_Block;
 use WP_HTML_Tag_Processor;
 use WP_Post;
 use WP_Query;
+use WP_Widget_Media_Audio;
+use WP_Widget_Media_Gallery;
+use WP_Widget_Media_Image;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -25,7 +29,7 @@ defined( 'ABSPATH' ) || exit;
  * @return bool Whether to switch to the media site.
  */
 function should_switch_for_attachment( $attachment_id ): bool {
-	return ! is_media_site() && get_site_id() !== get_current_blog_id() && is_media_site_attachment( $attachment_id );
+	return get_site_id() !== get_current_blog_id() && is_media_site_attachment( $attachment_id );
 }
 
 /**
@@ -103,12 +107,37 @@ function downsized_image( string $action, $attachment_id, $size, $image = false 
 }
 
 /**
+ * Returns whether `$callback` is the only registered callback on `$hook_name`.
+ *
+ * @param string   $hook_name WordPress filter or action hook name.
+ * @param callable $callback  Callback expected to be registered.
+ * @return bool True when no other callbacks are registered on the hook.
+ */
+function is_sole_filter_callback( string $hook_name, $callback ): bool {
+	$hook = $GLOBALS['wp_filter'][ $hook_name ] ?? null;
+	if ( ! $hook || empty( $hook->callbacks ) ) {
+		return true;
+	}
+
+	$count = 0;
+	foreach ( $hook->callbacks as $priority_callbacks ) {
+		$count += count( $priority_callbacks );
+		if ( $count > 1 ) {
+			return false;
+		}
+	}
+
+	return 1 === $count && false !== has_filter( $hook_name, $callback );
+}
+
+/**
  * Filters the image src result so it comes from the network media library site.
  *
  * This applies the `wp_get_attachment_image_src` filter again on the media site, so its callbacks that read the
- * attachment run there too. It reuses the media site result of the `image_downsize` call just before it. It also
- * covers attachments that aren't images: core falls back to the local site when `image_downsize()` finds nothing,
- * where it can find a different attachment with the same ID or a generic icon.
+ * attachment run there too. It reuses the media site result of the `image_downsize` call just before it, and
+ * skips the extra site switch when no other callback is registered on the filter. It also covers attachments that
+ * aren't images: core falls back to the local site when `image_downsize()` finds nothing, where it can find a
+ * different attachment with the same ID or a generic icon.
  *
  * @param array|false  $image         Either array with src, width & height, icon src, or false.
  * @param int          $attachment_id Image attachment ID.
@@ -123,6 +152,11 @@ function filter_wp_get_attachment_image_src( $image, $attachment_id, $size, $ico
 
 	$downsized = downsized_image( 'take', $attachment_id, $size );
 
+	if ( null !== $downsized && ( $downsized[0] || ! $icon )
+		&& is_sole_filter_callback( 'wp_get_attachment_image_src', __NAMESPACE__ . '\filter_wp_get_attachment_image_src' ) ) {
+		return $downsized[0];
+	}
+
 	return with_media_site(
 		static function () use ( $attachment_id, $size, $icon, $downsized ) {
 			// Core only changes the downsized image when there's none and an icon is wanted.
@@ -136,7 +170,7 @@ function filter_wp_get_attachment_image_src( $image, $attachment_id, $size, $ico
 		}
 	);
 }
-add_filter( 'wp_get_attachment_image_src', __NAMESPACE__ . '\filter_wp_get_attachment_image_src', 999, 4 );
+add_filter( 'wp_get_attachment_image_src', __NAMESPACE__ . '\filter_wp_get_attachment_image_src', PHP_INT_MAX, 4 );
 
 /**
  * Loads the featured images of the loops running on the current site before a featured image from the media site renders.
@@ -179,7 +213,7 @@ add_action( 'begin_fetch_post_thumbnail_html', __NAMESPACE__ . '\prime_running_l
  * @return string The post thumbnail HTML.
  */
 function filter_post_thumbnail_html( $html, $post_id, $post_thumbnail_id, $size, $attr ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the filter callback signature.
-	if ( '' === $html || ! should_switch_for_attachment( $post_thumbnail_id ) ) {
+	if ( ! is_string( $html ) || '' === $html || ! should_switch_for_attachment( $post_thumbnail_id ) ) {
 		return $html;
 	}
 
@@ -266,6 +300,10 @@ function render_post_thumbnail( string $html, int $attachment_id, $size, array $
  * @param WP_Query $query The query.
  */
 function start_loop( $query ) {
+	if ( ! $query instanceof WP_Query || get_site_id() === get_current_blog_id() ) {
+		return;
+	}
+
 	$query->network_media_library_thumbnail_loop_primed = false;
 	running_loops( $query, true );
 }
@@ -277,6 +315,10 @@ add_action( 'loop_start', __NAMESPACE__ . '\start_loop' );
  * @param WP_Query $query The query.
  */
 function end_loop( $query ) {
+	if ( ! $query instanceof WP_Query ) {
+		return;
+	}
+
 	running_loops( $query, false );
 }
 add_action( 'loop_end', __NAMESPACE__ . '\end_loop' );
@@ -284,7 +326,8 @@ add_action( 'loop_end', __NAMESPACE__ . '\end_loop' );
 /**
  * Adds or removes a running loop, and returns the running loops.
  *
- * A loop that is left with `break` never fires `loop_end`, so it stays until its query is no longer in the loop.
+ * Weak references prevent loops aborted with `break` from pinning `WP_Query` objects in memory
+ * for the remainder of the request.
  *
  * @param WP_Query|null $query   A query whose loop starts or ends, or null to read the loops.
  * @param bool          $running Whether the query's loop starts.
@@ -297,28 +340,33 @@ function running_loops( $query = null, bool $running = false ): array {
 		$loops = array_filter(
 			$loops,
 			static function ( $loop ) use ( $query ) {
-				return $loop['query'] !== $query;
+				return $loop['ref']->get() !== $query;
 			}
 		);
 
 		if ( $running ) {
 			$loops[] = [
-				'query' => $query,
-				'site'  => get_current_blog_id(),
+				'ref'  => WeakReference::create( $query ),
+				'site' => get_current_blog_id(),
 			];
 		}
 	}
 
-	$loops = array_values(
-		array_filter(
-			$loops,
-			static function ( $loop ) {
-				return $loop['query']->in_the_loop;
-			}
-		)
-	);
+	$active = [];
+	$kept   = [];
+	foreach ( $loops as $loop ) {
+		$instance = $loop['ref']->get();
+		if ( $instance instanceof WP_Query && $instance->in_the_loop ) {
+			$kept[]   = $loop;
+			$active[] = [
+				'query' => $instance,
+				'site'  => $loop['site'],
+			];
+		}
+	}
+	$loops = $kept;
 
-	return $loops;
+	return $active;
 }
 
 /**
@@ -462,9 +510,13 @@ function load_post_thumbnails( array $post_ids ) {
  * @param string   $content  Rendered block HTML.
  * @param array    $block    Parsed block.
  * @param WP_Block $instance Block instance.
- * @return string Rendered block HTML.
+ * @return mixed Rendered block HTML.
  */
-function filter_image_block_lightbox( string $content, array $block, WP_Block $instance ): string {
+function filter_image_block_lightbox( $content, $block, $instance ) {
+	if ( ! is_string( $content ) || ! is_array( $block ) || ! $instance instanceof WP_Block ) {
+		return $content;
+	}
+
 	$attachment_id = (int) ( $block['attrs']['id'] ?? 0 );
 
 	// Core registers its callback for each Image block with an enabled lightbox.
@@ -482,56 +534,314 @@ function filter_image_block_lightbox( string $content, array $block, WP_Block $i
 add_filter( 'render_block_core/image', __NAMESPACE__ . '\filter_image_block_lightbox', 14, 3 );
 
 /**
+ * Replaces the alt text on `core/media-text` blocks using a shared featured image.
+ *
+ * Core reads `_wp_attachment_image_alt` on the content site instead of switching to the media site.
+ *
+ * @param mixed $content Rendered block HTML.
+ * @param mixed $block   Parsed block array.
+ * @return mixed Rendered block HTML.
+ */
+function filter_media_text_block_alt( $content, $block ) {
+	if ( ! is_string( $content ) || ! is_array( $block ) || empty( $block['attrs']['useFeaturedImage'] ) ) {
+		return $content;
+	}
+
+	$thumb_id = (int) get_post_thumbnail_id();
+	if ( ! should_switch_for_attachment( $thumb_id ) ) {
+		return $content;
+	}
+
+	prime_running_loop_thumbnails( (int) get_the_ID(), $thumb_id );
+
+	$alt = with_media_site(
+		static function () use ( $thumb_id ): string {
+			return trim( wp_strip_all_tags( (string) get_post_meta( $thumb_id, '_wp_attachment_image_alt', true ) ) );
+		}
+	);
+
+	$processor    = new WP_HTML_Tag_Processor( $content );
+	$figure_query = [
+		'tag_name'   => 'FIGURE',
+		'class_name' => 'wp-block-media-text__media',
+	];
+
+	if ( 'right' === ( $block['attrs']['mediaPosition'] ?? null ) ) {
+		while ( $processor->next_tag( $figure_query ) ) {
+			$processor->set_bookmark( 'media_figure' );
+		}
+		if ( ! $processor->has_bookmark( 'media_figure' ) ) {
+			return $content;
+		}
+		$processor->seek( 'media_figure' );
+	} elseif ( ! $processor->next_tag( $figure_query ) ) {
+		return $content;
+	}
+
+	$image_class = 'wp-image-' . $thumb_id;
+	while ( $processor->next_tag( [ 'tag_closers' => 'visit' ] ) ) {
+		if ( 'FIGURE' === $processor->get_tag() && $processor->is_tag_closer() ) {
+			break;
+		}
+		if ( 'IMG' === $processor->get_tag() && ! $processor->is_tag_closer() && $processor->has_class( $image_class ) ) {
+			$processor->set_attribute( 'alt', $alt );
+			return $processor->get_updated_html();
+		}
+	}
+
+	return $content;
+}
+add_filter( 'render_block_core/media-text', __NAMESPACE__ . '\filter_media_text_block_alt', 10, 2 );
+
+/**
+ * Replaces `role="img"` and `aria-label` on `core/cover` parallax/repeated blocks using a shared featured image.
+ *
+ * Core reads `_wp_attachment_image_alt` on the content site for the background `<div>` branch.
+ *
+ * @param mixed $content Rendered block HTML.
+ * @param mixed $block   Parsed block array.
+ * @return mixed Rendered block HTML.
+ */
+function filter_cover_block_alt( $content, $block ) {
+	if ( ! is_string( $content ) || ! is_array( $block ) || empty( $block['attrs']['useFeaturedImage'] ) ) {
+		return $content;
+	}
+
+	if ( 'image' !== ( $block['attrs']['backgroundType'] ?? 'image' ) ) {
+		return $content;
+	}
+
+	if ( empty( $block['attrs']['hasParallax'] ) && empty( $block['attrs']['isRepeated'] ) ) {
+		return $content;
+	}
+
+	$thumb_id = (int) get_post_thumbnail_id();
+	if ( ! should_switch_for_attachment( $thumb_id ) ) {
+		return $content;
+	}
+
+	prime_running_loop_thumbnails( (int) get_the_ID(), $thumb_id );
+
+	$alt = with_media_site(
+		static function () use ( $thumb_id ): string {
+			return trim( wp_strip_all_tags( (string) get_post_meta( $thumb_id, '_wp_attachment_image_alt', true ) ) );
+		}
+	);
+
+	$processor   = new WP_HTML_Tag_Processor( $content );
+	$image_class = 'wp-image-' . $thumb_id;
+
+	while ( $processor->next_tag(
+		[
+			'tag_name'   => 'DIV',
+			'class_name' => 'wp-block-cover__image-background',
+		]
+	) ) {
+		if ( ! $processor->has_class( $image_class ) ) {
+			continue;
+		}
+
+		if ( '' !== $alt ) {
+			$processor->set_attribute( 'role', 'img' );
+			$processor->set_attribute( 'aria-label', $alt );
+		} else {
+			$processor->remove_attribute( 'role' );
+			$processor->remove_attribute( 'aria-label' );
+		}
+
+		return $processor->get_updated_html();
+	}
+
+	return $content;
+}
+add_filter( 'render_block_core/cover', __NAMESPACE__ . '\filter_cover_block_alt', 10, 2 );
+
+/**
+ * Applies media-site dimensions and aspect-ratio to `core/video` blocks referencing a shared attachment.
+ *
+ * @param mixed $content Rendered block HTML.
+ * @param mixed $block   Parsed block array.
+ * @return mixed Rendered block HTML.
+ */
+function filter_video_block_dimensions( $content, $block ) {
+	if ( ! is_string( $content ) || ! is_array( $block ) || false === stripos( $content, '<video' ) ) {
+		return $content;
+	}
+
+	$attachment_id = $block['attrs']['id'] ?? 0;
+	if ( ! is_int( $attachment_id ) || ! should_switch_for_attachment( $attachment_id ) ) {
+		return $content;
+	}
+
+	$metadata = with_media_site(
+		static function () use ( $attachment_id ) {
+			return 'attachment' === get_post_type( $attachment_id ) ? wp_get_attachment_metadata( $attachment_id ) : false;
+		}
+	);
+
+	$has_dimensions = is_array( $metadata )
+		&& isset( $metadata['width'], $metadata['height'] )
+		&& is_int( $metadata['width'] ) && is_int( $metadata['height'] )
+		&& $metadata['width'] > 0 && $metadata['height'] > 0;
+
+	if ( ! $has_dimensions ) {
+		return $content;
+	}
+
+	$processor = new WP_HTML_Tag_Processor( $content );
+	if ( ! $processor->next_tag( [ 'tag_name' => 'VIDEO' ] ) ) {
+		return $content;
+	}
+
+	$style = $processor->get_attribute( 'style' );
+	$style = is_string( $style ) ? (string) preg_replace( '/^aspect-ratio:\s*[0-9]+\s*\/\s*[0-9]+;/', '', $style ) : '';
+
+	$processor->set_attribute( 'width', (string) $metadata['width'] );
+	$processor->set_attribute( 'height', (string) $metadata['height'] );
+	$processor->set_attribute(
+		'style',
+		sprintf( 'aspect-ratio: %d / %d;', $metadata['width'], $metadata['height'] ) . $style
+	);
+
+	return $processor->get_updated_html();
+}
+add_filter( 'render_block_core/video', __NAMESPACE__ . '\filter_video_block_dimensions', 10, 2 );
+
+/**
+ * Suppresses core's local fallback query when a shared `[gallery]` shortcode renders empty.
+ *
+ * Returning an empty string from `post_gallery` lets `gallery_shortcode()` proceed to `shortcode_atts()`
+ * and `get_posts()`. Replacing `include` with `'0,0'` forces an empty result set so core returns `''`
+ * rather than falling back to colliding local attachments or requiring a whitespace sentinel.
+ *
+ * @param array|null $expected_attr The original `$attr` array to suppress, or null to clear pending state.
+ */
+function suppress_empty_gallery_fallback( ?array $expected_attr = null ): void {
+	static $clear_hook = null;
+	static $atts_hook  = null;
+
+	if ( null !== $clear_hook ) {
+		remove_filter( 'post_gallery', $clear_hook, PHP_INT_MAX );
+		$clear_hook = null;
+	}
+	if ( null !== $atts_hook ) {
+		remove_filter( 'shortcode_atts_gallery', $atts_hook, PHP_INT_MAX );
+		$atts_hook = null;
+	}
+
+	if ( null === $expected_attr ) {
+		return;
+	}
+
+	$origin_blog_id = get_current_blog_id();
+
+	$clear_hook = static function ( $output ) {
+		if ( ! empty( $output ) ) {
+			suppress_empty_gallery_fallback( null );
+		}
+
+		return $output;
+	};
+
+	$atts_hook = static function ( $out, $pairs, $atts ) use ( $expected_attr, $origin_blog_id ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve shortcode_atts_gallery signature.
+		if ( get_current_blog_id() !== $origin_blog_id || $atts !== $expected_attr ) {
+			return $out;
+		}
+
+		suppress_empty_gallery_fallback( null );
+		$out['include'] = '0,0';
+		$out['exclude'] = '';
+
+		return $out;
+	};
+
+	add_filter( 'post_gallery', $clear_hook, PHP_INT_MAX );
+	add_filter( 'shortcode_atts_gallery', $atts_hook, PHP_INT_MAX, 3 );
+}
+
+/**
  * Filters the default gallery shortcode output so it shows media from the network media library site.
  *
  * A gallery that lists its attachments renders on the local site when the `network-media-library/is_media_site_attachment`
- * filter marks every listed attachment as local. Otherwise the whole gallery renders on the media site, so a gallery
- * can't mix local and media site attachments.
+ * filter marks every listed attachment as local. Mixed galleries filter out local IDs before rendering on the media site
+ * so colliding media-site attachments are never pulled in.
  *
- * @param string       $output   The gallery output.
- * @param array|string $attr     Attributes passed to the gallery shortcode.
- * @param int          $instance Unique numeric ID of this gallery shortcode instance.
- * @return string The gallery output.
+ * @param mixed $output   The gallery output.
+ * @param mixed $attr     Attributes passed to the gallery shortcode.
+ * @param mixed $instance Unique numeric ID of this gallery shortcode instance.
+ * @return mixed The gallery output.
  */
-function filter_post_gallery( string $output, $attr, int $instance ): string { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Preserve the filter callback signature.
-	if ( ! empty( $output ) || get_current_blog_id() === get_site_id() || empty( $attr['include'] ) ) {
+function filter_post_gallery( $output, $attr, $instance ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Preserve the filter callback signature.
+	if ( ! is_string( $output ) || '' !== $output || get_current_blog_id() === get_site_id() || ! is_array( $attr ) || empty( $attr['include'] ) ) {
 		return $output;
 	}
 
-	$attachment_ids = array_filter( wp_parse_id_list( $attr['include'] ), __NAMESPACE__ . '\is_media_site_attachment' );
+	suppress_empty_gallery_fallback( null );
+
+	$attachment_ids = array_values( array_filter( wp_parse_id_list( $attr['include'] ), __NAMESPACE__ . '\is_media_site_attachment' ) );
 	if ( ! $attachment_ids ) {
 		return $output;
 	}
 
+	$media_attr            = $attr;
+	$media_attr['include'] = implode( ',', $attachment_ids );
+	unset( $media_attr['ids'] );
+
 	$gallery = with_media_site(
-		static function () use ( $attr ) {
-			return gallery_shortcode( $attr );
+		static function () use ( $media_attr ) {
+			return gallery_shortcode( $media_attr );
 		}
 	);
 
-	// Core treats an empty string as a request to render the gallery itself.
-	return '' === $gallery ? ' ' : $gallery;
+	if ( '' === $gallery ) {
+		suppress_empty_gallery_fallback( $attr );
+	}
+
+	return $gallery;
 }
 add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
 
 /**
- * Warms shared image caches in one trip before core filters the content's image tags.
+ * Warms shared image caches in one trip before block rendering and content tag filtering.
  *
- * @param string $content Content markup.
- * @return string Unchanged content markup.
+ * @param mixed $content Content markup.
+ * @return mixed Unchanged content markup.
  */
 function prime_content_image_caches( $content ) {
+	if ( ! is_string( $content ) || get_site_id() === get_current_blog_id() ) {
+		return $content;
+	}
+
+	$hook            = (string) current_filter();
+	$block_hook      = in_array( $hook, [ 'the_content', 'widget_block_content' ], true );
+	$hook_priority   = $block_hook ? 8 : 11;
+	$tags_priority   = has_filter( $hook, 'wp_filter_content_tags' );
+	$blocks_priority = $block_hook ? has_filter( $hook, 'do_blocks' ) : false;
+
 	// Skip passes where core already filtered the tags or temporarily removed its filter, such as excerpt generation.
-	$core_priority = has_filter( current_filter(), 'wp_filter_content_tags' );
-	if ( false === $core_priority || $core_priority <= 11 || is_media_site() || get_site_id() === get_current_blog_id() ) {
+	$will_filter_tags     = false !== $tags_priority && $tags_priority > $hook_priority;
+	$will_render_lightbox = false !== $blocks_priority && $blocks_priority > $hook_priority
+		&& false !== strpos( $content, '<!-- wp:image' ) && false !== strpos( $content, '"lightbox"' );
+
+	if ( ! $will_filter_tags && ! $will_render_lightbox ) {
 		return $content;
 	}
 
-	if ( preg_match_all( '/wp-image-([0-9]+)/i', $content, $matches ) < 2 ) {
+	$raw_ids = [];
+	if ( $will_filter_tags && false !== strpos( $content, 'wp-image-' )
+		&& preg_match_all( '/wp-image-([0-9]+)/i', $content, $matches ) ) {
+		$raw_ids = array_merge( $raw_ids, $matches[1] );
+	}
+	if ( $will_render_lightbox
+		&& preg_match_all( '/<!--\s+wp:image\s+\{(?:(?!-->).)*?"id"\s*:\s*([0-9]+)/s', $content, $block_matches ) ) {
+		$raw_ids = array_merge( $raw_ids, $block_matches[1] );
+	}
+
+	if ( count( $raw_ids ) < 2 ) {
 		return $content;
 	}
 
-	$ids = array_filter( wp_parse_id_list( $matches[1] ), __NAMESPACE__ . '\is_media_site_attachment' );
+	$ids = array_filter( wp_parse_id_list( $raw_ids ), __NAMESPACE__ . '\is_media_site_attachment' );
 	if ( count( $ids ) >= 2 ) {
 		with_media_site(
 			static function () use ( $ids ) {
@@ -542,10 +852,10 @@ function prime_content_image_caches( $content ) {
 
 	return $content;
 }
-add_filter( 'the_content', __NAMESPACE__ . '\prime_content_image_caches', 11 );
+add_filter( 'the_content', __NAMESPACE__ . '\prime_content_image_caches', 8 );
 add_filter( 'the_excerpt', __NAMESPACE__ . '\prime_content_image_caches', 11 );
 add_filter( 'widget_text_content', __NAMESPACE__ . '\prime_content_image_caches', 11 );
-add_filter( 'widget_block_content', __NAMESPACE__ . '\prime_content_image_caches', 11 );
+add_filter( 'widget_block_content', __NAMESPACE__ . '\prime_content_image_caches', 8 );
 
 /**
  * Resolves dimensions against media site metadata before core computes loading attributes.
@@ -594,7 +904,7 @@ add_filter( 'wp_img_tag_add_srcset_and_sizes_attr', __NAMESPACE__ . '\skip_local
  * @return string Image markup.
  */
 function filter_content_image_tag( $image, $context, $attachment_id ) {
-	if ( false !== strpos( $image, ' srcset=' ) || ! should_switch_for_attachment( $attachment_id ) ) {
+	if ( ! is_string( $image ) || false !== strpos( $image, ' srcset=' ) || ! should_switch_for_attachment( $attachment_id ) ) {
 		return $image;
 	}
 
@@ -634,7 +944,7 @@ function filter_get_custom_logo( $html, $blog_id ) {
 			return $html;
 		}
 
-		$logo = attachment_is_image( $custom_logo_id ) ? get_custom_logo_html( $custom_logo_id, $blog_id ) : '';
+		$logo = get_custom_logo_html( $custom_logo_id, $blog_id );
 		if ( '' === $logo && is_customize_preview() ) {
 			return sprintf(
 				'<a href="%1$s" class="custom-logo-link" style="display:none;"><img class="custom-logo" alt="" /></a>',
@@ -656,45 +966,52 @@ add_filter( 'get_custom_logo', __NAMESPACE__ . '\filter_get_custom_logo', 0, 2 )
 /**
  * Returns the custom logo markup for an image on the network media library site.
  *
- * This matches the markup of `get_custom_logo()` in WordPress 7.1.
+ * This matches the markup of `get_custom_logo()` in WordPress 7.1 while performing all media-site
+ * lookups inside a single `with_media_site()` call.
  *
  * @param int $custom_logo_id Custom logo attachment ID.
  * @param int $blog_id        ID of the blog to get the custom logo for.
  * @return string Custom logo markup.
  */
 function get_custom_logo_html( int $custom_logo_id, $blog_id ): string {
-	$custom_logo_attr = [
-		'class'   => 'custom-logo',
-		'loading' => false,
-	];
-
 	$unlink_homepage_logo = (bool) get_theme_support( 'custom-logo', 'unlink-homepage-logo' );
+	$is_front_unpaged     = is_front_page() && ! is_paged();
+	$decorative           = $unlink_homepage_logo && $is_front_unpaged;
+	$site_name            = $decorative ? '' : get_bloginfo( 'name', 'display' );
 
-	if ( $unlink_homepage_logo && is_front_page() && ! is_paged() ) {
-		// The logo is decorative on the home page.
-		$custom_logo_attr['alt'] = '';
-	} else {
-		$image_alt = with_media_site(
-			static function () use ( $custom_logo_id ) {
-				return get_post_meta( $custom_logo_id, '_wp_attachment_image_alt', true );
+	$image = with_media_site(
+		static function () use ( $custom_logo_id, $blog_id, $decorative, $site_name ): string {
+			if ( ! wp_attachment_is_image( $custom_logo_id ) ) {
+				return '';
 			}
-		);
 
-		if ( empty( $image_alt ) ) {
-			$custom_logo_attr['alt'] = get_bloginfo( 'name', 'display' );
+			$custom_logo_attr = [
+				'class'   => 'custom-logo',
+				'loading' => false,
+			];
+
+			if ( $decorative ) {
+				// The logo is decorative on the home page.
+				$custom_logo_attr['alt'] = '';
+			} else {
+				$image_alt = get_post_meta( $custom_logo_id, '_wp_attachment_image_alt', true );
+				if ( empty( $image_alt ) ) {
+					$custom_logo_attr['alt'] = $site_name;
+				}
+			}
+
+			/** This filter is documented in wp-includes/general-template.php */
+			$custom_logo_attr = apply_filters( 'get_custom_logo_image_attributes', $custom_logo_attr, $custom_logo_id, $blog_id );
+
+			return wp_get_attachment_image( $custom_logo_id, 'full', false, $custom_logo_attr );
 		}
-	}
-
-	/** This filter is documented in wp-includes/general-template.php */
-	$custom_logo_attr = apply_filters( 'get_custom_logo_image_attributes', $custom_logo_attr, $custom_logo_id, $blog_id );
-
-	$image = get_attachment_image( $custom_logo_id, 'full', false, $custom_logo_attr );
+	);
 
 	if ( ! $image ) {
 		return '';
 	}
 
-	if ( $unlink_homepage_logo && is_front_page() && ! is_paged() ) {
+	if ( $decorative ) {
 		return sprintf( '<span class="custom-logo-link">%1$s</span>', $image );
 	}
 
@@ -708,3 +1025,136 @@ function get_custom_logo_html( int $custom_logo_id, $blog_id ): string {
 		$image
 	);
 }
+
+/**
+ * Syncs the `wp-custom-logo` body class with shared media-site custom logos.
+ *
+ * Core's `get_body_class()` calls the unfilterable `has_custom_logo()`, which checks the content site only.
+ *
+ * @param mixed $classes Body CSS classes.
+ * @return mixed Filtered body CSS classes.
+ */
+function filter_body_class( $classes ) {
+	if ( ! is_array( $classes ) || get_site_id() === get_current_blog_id() ) {
+		return $classes;
+	}
+
+	$custom_logo_id = (int) get_theme_mod( 'custom_logo' );
+	if ( ! is_media_site_attachment( $custom_logo_id ) ) {
+		return $classes;
+	}
+
+	$has_logo = attachment_is_image( $custom_logo_id );
+	if ( $has_logo && ! in_array( 'wp-custom-logo', $classes, true ) ) {
+		$classes[] = 'wp-custom-logo';
+	} elseif ( ! $has_logo ) {
+		$classes = array_values( array_diff( $classes, [ 'wp-custom-logo' ] ) );
+	}
+
+	return $classes;
+}
+add_filter( 'body_class', __NAMESPACE__ . '\filter_body_class' );
+
+/**
+ * Renders legacy core Gallery, Image, and Audio widgets referencing shared media-site attachments.
+ *
+ * Core's `WP_Widget_Media_Gallery::has_content()` checks `get_post_type()` locally and suppresses the widget,
+ * while Image and Audio widgets fall back to raw URLs or colliding local attachments.
+ *
+ * @param array|false $instance Widget instance settings, or false if already short-circuited.
+ * @param \WP_Widget  $widget   Widget object.
+ * @param array       $args     Widget display arguments.
+ * @return array|false Original instance when unhandled, or false after rendering/suppressing.
+ */
+function filter_media_widget_display( $instance, $widget, $args ) {
+	if ( ! is_array( $instance ) || ! is_array( $args ) || get_site_id() === get_current_blog_id() ) {
+		return $instance;
+	}
+
+	if ( $widget instanceof WP_Widget_Media_Gallery ) {
+		if ( empty( $instance['ids'] ) ) {
+			return $instance;
+		}
+
+		$ids        = wp_parse_id_list( $instance['ids'] );
+		$shared_ids = array_values( array_filter( $ids, __NAMESPACE__ . '\is_media_site_attachment' ) );
+		if ( ! $shared_ids ) {
+			return $instance;
+		}
+
+		$all_valid = with_media_site(
+			static function () use ( $shared_ids ): bool {
+				_prime_post_caches( $shared_ids, false, false );
+				foreach ( $shared_ids as $attachment_id ) {
+					if ( 'attachment' !== get_post_type( $attachment_id ) ) {
+						return false;
+					}
+				}
+				return true;
+			}
+		);
+
+		if ( ! $all_valid ) {
+			return false;
+		}
+
+		$parsed = wp_parse_args( $instance, wp_list_pluck( $widget->get_instance_schema(), 'default' ) );
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Matches WP_Widget_Media::widget().
+		echo $args['before_widget'] ?? '';
+		/** This filter is documented in wp-includes/widgets/class-wp-widget-pages.php */
+		$title = apply_filters( 'widget_title', $parsed['title'], $parsed, $widget->id_base );
+		if ( $title ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Matches WP_Widget_Media::widget().
+			echo ( $args['before_title'] ?? '' ) . $title . ( $args['after_title'] ?? '' );
+		}
+		/** This filter is documented in wp-includes/widgets/class-wp-widget-media.php */
+		$parsed = apply_filters( "widget_{$widget->id_base}_instance", $parsed, $args, $widget );
+		$widget->render_media( $parsed );
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Matches WP_Widget_Media::widget().
+		echo $args['after_widget'] ?? '';
+
+		return false;
+	}
+
+	if ( $widget instanceof WP_Widget_Media_Image || $widget instanceof WP_Widget_Media_Audio ) {
+		$attachment_id = (int) ( $instance['attachment_id'] ?? 0 );
+		if ( ! is_media_site_attachment( $attachment_id ) ) {
+			return $instance;
+		}
+
+		$parsed    = wp_parse_args( $instance, wp_list_pluck( $widget->get_instance_schema(), 'default' ) );
+		$mime_type = $widget->widget_options['mime_type'] ?? '';
+		$has_media = with_media_site(
+			static function () use ( $widget, $attachment_id, $mime_type ): bool {
+				return $widget->is_attachment_with_mime_type( $attachment_id, $mime_type );
+			}
+		);
+
+		if ( ! $has_media && empty( $parsed['url'] ) ) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Matches WP_Widget_Media::widget().
+		echo $args['before_widget'] ?? '';
+		/** This filter is documented in wp-includes/widgets/class-wp-widget-pages.php */
+		$title = apply_filters( 'widget_title', $parsed['title'], $parsed, $widget->id_base );
+		if ( $title ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Matches WP_Widget_Media::widget().
+			echo ( $args['before_title'] ?? '' ) . $title . ( $args['after_title'] ?? '' );
+		}
+		/** This filter is documented in wp-includes/widgets/class-wp-widget-media.php */
+		$parsed = apply_filters( "widget_{$widget->id_base}_instance", $parsed, $args, $widget );
+		with_media_site(
+			static function () use ( $widget, $parsed ): void {
+				$widget->render_media( $parsed );
+			}
+		);
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Matches WP_Widget_Media::widget().
+		echo $args['after_widget'] ?? '';
+
+		return false;
+	}
+
+	return $instance;
+}
+add_filter( 'widget_display_callback', __NAMESPACE__ . '\filter_media_widget_display', 10, 3 );
