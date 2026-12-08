@@ -81,6 +81,8 @@ Register Attachment field groups in PHP or Local JSON, or save them on the media
 
 Reported as compatible upstream: [BuddyPress](https://wordpress.org/plugins/buddypress/), [Extended CPTs](https://github.com/johnbillion/extended-cpts), [Gutenberg](https://wordpress.org/plugins/gutenberg/), [Stream](https://wordpress.org/plugins/stream/), [User Profile Picture](https://wordpress.org/plugins/metronet-profile-picture/).
 
+When a plugin nests new post inserts on the same content site before `save_post`, it should set the shared featured image after insertion.
+
 ## Development
 
 Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, unzip, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables. The installer downloads Secure Custom Fields 6.9.10 for the ACF integration tests. The ACF tests report a skip if Secure Custom Fields is absent.
