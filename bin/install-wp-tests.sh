@@ -57,6 +57,13 @@ if [[ ! -d "$release_dir" ]]; then
 	mv "$staging_dir/release" "$release_dir"
 fi
 
+# Pin the fixture to the same release used for the ACF integration tests.
+if [[ ! -f "$tests_dir/secure-custom-fields/secure-custom-fields.php" ]]; then
+	curl -fsSL --retry 2 --connect-timeout 10 --speed-time 20 --speed-limit 1024 'https://downloads.wordpress.org/plugin/secure-custom-fields.6.9.10.zip' -o "$staging_dir/secure-custom-fields.zip"
+	unzip -q "$staging_dir/secure-custom-fields.zip" -d "$staging_dir"
+	mv "$staging_dir/secure-custom-fields" "$tests_dir/secure-custom-fields"
+fi
+
 mysql_args=(--host="${db_host%:*}" --user="$db_user")
 if [[ $db_host == *:* ]]; then
 	mysql_args+=(--protocol=TCP --port="${db_host##*:}")

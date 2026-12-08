@@ -38,7 +38,8 @@ jobs:
           extensions: gd, mysqli
           coverage: none
       - run: composer install --no-interaction --prefer-dist
-      - run: bin/install-wp-tests.sh nml_tests root root "127.0.0.1:${{ job.services.mariadb.ports['3306'] }}" latest
+      - name: Install WordPress and Secure Custom Fields
+        run: bin/install-wp-tests.sh nml_tests root root "127.0.0.1:${{ job.services.mariadb.ports['3306'] }}" latest
       - run: composer test
         env:
           NML_MEDIA_TRASH: ${{ matrix.media_trash }}

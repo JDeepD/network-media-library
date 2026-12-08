@@ -48,6 +48,8 @@ Use the media library as usual on any site. Uploads go to the media site, and th
 * Shared attachments can be deleted only from the media site, unless `network-media-library/allow_delete` allows it.
 * In theme code, use the plugin's template functions where core functions read attachments from the current site. See [doc.md](doc.md#template-functions).
 
+For ACF fields on attachments, such as Photographer or Credit, register the Attachment field group in code with `acf_add_local_field_group()` or load it on the media site using ACF Local JSON. The media modal reads and writes these fields on the media site. A field group stored only in a content site's database is unavailable there.
+
 ## Development
 
 ```sh

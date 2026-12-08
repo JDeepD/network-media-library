@@ -75,11 +75,13 @@ Explicitly supported plugins:
 * [Regenerate Thumbnails](https://wordpress.org/plugins/regenerate-thumbnails/)
 * [WP User Avatars](https://wordpress.org/plugins/wp-user-avatars/)
 
+ACF Image, File and Gallery fields resolve shared media using the configured return format. Relationship and Post Object fields resolve shared media when their post type is restricted to Attachment. Use the site ownership filter for older attachments stored locally.
+
 Reported as compatible upstream: [BuddyPress](https://wordpress.org/plugins/buddypress/), [Extended CPTs](https://github.com/johnbillion/extended-cpts), [Gutenberg](https://wordpress.org/plugins/gutenberg/), [Stream](https://wordpress.org/plugins/stream/), [User Profile Picture](https://wordpress.org/plugins/metronet-profile-picture/).
 
 ## Development
 
-Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables.
+Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, unzip, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables. The installer downloads Secure Custom Fields 6.9.10 for the ACF integration tests. The ACF tests report a skip if Secure Custom Fields is absent.
 
 ```sh
 composer install
