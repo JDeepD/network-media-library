@@ -29,6 +29,8 @@ add_filter( 'network-media-library/site_id', function( $site_id ) {
 } );
 ```
 
+For custom integrations, filter `network-media-library/ajax_actions` to change the list of authenticated AJAX actions (without the `wp_ajax_` prefix). Register this filter before Network Media Library loads, for example in an earlier mu-plugin loader. The `network-media-library/rest_routes` filter changes the list of route prefixes that switch to the media site during REST dispatch.
+
 ## Usage
 
 Use the media library on the sites on your network just as you would normally. All media will be transparently stored on and served from the chosen central media library site.
@@ -59,6 +61,19 @@ The following plugins and libraries have been tested and confirmed as compatible
 * [User Profile Picture](https://wordpress.org/plugins/metronet-profile-picture/)
 
 I plan to fully test (and add support if necessary) many other plugins and libraries, including CMB2, Fieldmanager, and many gallery and media management plugins. Stay tuned for updates!
+
+## Development
+
+Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables.
+
+```sh
+composer install
+bin/install-wp-tests.sh nml_tests root root 127.0.0.1:3306 latest
+composer test
+composer lint
+```
+
+The installer defaults to `.wp-tests/` in the checkout. Set `WP_TESTS_DIR` for both the installer and `composer test` to use another directory. The last argument accepts a specific WordPress release in place of `latest`.
 
 ## Screenshots
 
