@@ -107,6 +107,26 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * The Image block lightbox publishes the shared image's full-size URL.
+	 */
+	public function test_image_block_lightbox_uses_shared_attachment_metadata() {
+		list( $id, $url ) = $this->create_media_image();
+		$block            = sprintf(
+			'<!-- wp:image {"id":%d,"lightbox":{"enabled":true}} --><figure class="wp-block-image"><img src="%s" class="wp-image-%d" /></figure><!-- /wp:image -->',
+			$id,
+			esc_url( $url ),
+			$id
+		);
+
+		do_blocks( $block );
+		$state  = wp_interactivity_state( 'core/image' );
+		$images = $state['metadata'] ?? [];
+
+		$this->assertNotEmpty( $images );
+		$this->assertSame( $url, end( $images )['uploadedSrc'] );
+	}
+
+	/**
 	 * Returns the content hooks on which core filters img tags.
 	 *
 	 * @return array[] Hook names.

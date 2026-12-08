@@ -45,6 +45,7 @@ These work without changes: `wp_get_attachment_image_src()`, `wp_get_attachment_
 * Sites with legacy local uploads must configure `network-media-library/is_media_site_attachment` to return `false` for those IDs. This keeps a local `wp-image-N` class pointing to the local image when the media site has an attachment with the same ID.
 * The content width and height decision filter runs on the content site. For a shared image, the srcset decision filter can run on both sites. The media-site decision governs the generated srcset, and the media-site metadata lookup uses WordPress's object cache.
 * A gallery renders from the media site unless every attachment it lists is marked as local. Each gallery uses a single site.
+* The Gallery block's dynamic **Use attached images** mode relies on the local post's attachment parents, so it cannot display shared files as attachments of a content-site post.
 
 ## Rendering performance
 

@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+use WP_Block;
 use WP_HTML_Tag_Processor;
 use WP_Post;
 use WP_Query;
@@ -454,6 +455,31 @@ function load_post_thumbnails( array $post_ids ) {
 		);
 	}
 }
+
+/**
+ * Runs core's enabled Image block lightbox renderer on the attachment's site.
+ *
+ * @param string   $content  Rendered block HTML.
+ * @param array    $block    Parsed block.
+ * @param WP_Block $instance Block instance.
+ * @return string Rendered block HTML.
+ */
+function filter_image_block_lightbox( string $content, array $block, WP_Block $instance ): string {
+	$attachment_id = (int) ( $block['attrs']['id'] ?? 0 );
+
+	// Core registers its callback for each Image block with an enabled lightbox.
+	if ( should_switch_for_attachment( $attachment_id )
+		&& remove_filter( 'render_block_core/image', 'block_core_image_render_lightbox', 15 ) ) {
+		return with_media_site(
+			static function () use ( $content, $block, $instance ) {
+				return block_core_image_render_lightbox( $content, $block, $instance );
+			}
+		);
+	}
+
+	return $content;
+}
+add_filter( 'render_block_core/image', __NAMESPACE__ . '\filter_image_block_lightbox', 14, 3 );
 
 /**
  * Filters the default gallery shortcode output so it shows media from the network media library site.
