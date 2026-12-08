@@ -156,6 +156,56 @@ function restore_after_media_list_query( $value ) {
 }
 
 /**
+ * Returns whether the current user can edit an attachment directly in the media site's admin.
+ *
+ * Temporarily disables `allow_media_library_access()` so the check reflects the user's actual
+ * capabilities on the media site rather than translated originating-site permissions.
+ *
+ * @param int $attachment_id Attachment post ID on the media site.
+ * @return bool Whether the current user can open the attachment edit screen on the media site.
+ */
+function current_user_can_edit_on_media_site( int $attachment_id ): bool {
+	if ( $attachment_id <= 0 ) {
+		return false;
+	}
+
+	$user_id = get_current_user_id();
+
+	if ( ! $user_id ) {
+		return false;
+	}
+
+	$media_site_id = get_site_id();
+
+	if ( ! is_super_admin( $user_id ) && ! is_user_member_of_blog( $user_id, $media_site_id ) ) {
+		return false;
+	}
+
+	$check = static function () use ( $attachment_id ) {
+		$callback = __NAMESPACE__ . '\allow_media_library_access';
+		$priority = has_filter( 'map_meta_cap', $callback );
+
+		if ( false !== $priority ) {
+			remove_filter( 'map_meta_cap', $callback, $priority );
+		}
+
+		try {
+			return current_user_can( 'edit_post', $attachment_id );
+		} finally {
+			if ( false !== $priority ) {
+				add_filter( 'map_meta_cap', $callback, $priority, 4 );
+			}
+		}
+	};
+
+	if ( get_current_blog_id() === $media_site_id ) {
+		return (bool) $check();
+	}
+
+	return (bool) with_media_site( $check );
+}
+
+/**
  * Filters the attachment data prepared for JavaScript.
  *
  * @param array      $response   Array of prepared attachment data.
@@ -171,6 +221,11 @@ function filter_wp_prepare_attachment_for_js( array $response, WP_Post $attachme
 	// Prevent media from being deleted from any site other than the network media library site.
 	// This is needed in order to prevent incorrect posts from being deleted on the local site.
 	unset( $response['nonces']['delete'] );
+
+	// Remove the "Edit more details" link unless the user can access the edit screen on the media site.
+	if ( empty( $response['editLink'] ) || ! current_user_can_edit_on_media_site( (int) $attachment->ID ) ) {
+		unset( $response['editLink'] );
+	}
 
 	return $response;
 }
