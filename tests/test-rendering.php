@@ -10,15 +10,8 @@ namespace Network_Media_Library\Tests;
 use RuntimeException;
 use WP_Query;
 use WP_REST_Request;
-use function Network_Media_Library\attachment_is_image;
-use function Network_Media_Library\downsize_image;
 use function Network_Media_Library\filter_post_gallery;
-use function Network_Media_Library\get_attachment_caption;
-use function Network_Media_Library\get_attachment_image;
-use function Network_Media_Library\get_attachment_url;
-use function Network_Media_Library\has_custom_logo;
 use function Network_Media_Library\is_media_site_attachment;
-use function Network_Media_Library\prime_post_thumbnail_caches;
 use function Network_Media_Library\with_blog;
 
 /**
@@ -1432,14 +1425,14 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		$this->assertSame( $attachment_id, $local_id );
 		$this->assertFalse( wp_get_attachment_image_src( $attachment_id, 'full' ) );
-		$this->assertFalse( downsize_image( $attachment_id, 'full' ) );
+		$this->assertFalse( nml_image_downsize( $attachment_id, 'full' ) );
 		$this->assertSame( $this->content_site_id, get_current_blog_id() );
 	}
 
 	/**
 	 * The downsizing helper downsizes an image on the site that stores it.
 	 */
-	public function test_downsize_image_uses_the_attachment_site() {
+	public function test_nml_image_downsize_uses_the_attachment_site() {
 		list( $media_id )             = $this->create_media_image();
 		list( $local_id, $local_url ) = $this->create_local_image( $media_id );
 		$media_medium_url             = $this->get_media_image_url( $media_id, 'medium' );
@@ -1447,15 +1440,15 @@ class Test_Rendering extends Multisite_Test_Case {
 			return $local_id === $attachment_id ? false : $is_media;
 		};
 
-		$media_image = downsize_image( $media_id, 'medium' );
+		$media_image = nml_image_downsize( $media_id, 'medium' );
 
 		add_filter( 'network-media-library/is_media_site_attachment', $filter, 10, 2 );
-		$local_image = downsize_image( $local_id, 'full' );
+		$local_image = nml_image_downsize( $local_id, 'full' );
 		remove_filter( 'network-media-library/is_media_site_attachment', $filter, 10 );
 
 		$this->assertSame( $media_medium_url, $media_image[0] );
 		$this->assertSame( $local_url, $local_image[0] );
-		$this->assertFalse( downsize_image( 0 ) );
+		$this->assertFalse( nml_image_downsize( 0 ) );
 	}
 
 	/**
@@ -1694,7 +1687,7 @@ class Test_Rendering extends Multisite_Test_Case {
 	/**
 	 * The public helper loads featured images for a list of posts in one batch.
 	 */
-	public function test_prime_post_thumbnail_caches_loads_posts_in_one_batch() {
+	public function test_nml_prime_post_thumbnail_caches_loads_posts_in_one_batch() {
 		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_primed_posts' ] );
 	}
 
@@ -1718,12 +1711,13 @@ class Test_Rendering extends Multisite_Test_Case {
 		);
 
 		$this->assertFalse( wp_get_attachment_url( $attachment_id ), 'Core has no hook before its local lookup.' );
-		$this->assertSame( $url, get_attachment_url( $attachment_id ) );
-		$this->assertSame( 'Canola in bloom', get_attachment_caption( $attachment_id ) );
-		$this->assertTrue( attachment_is_image( $attachment_id ) );
-		$this->assertFalse( attachment_is_image( $document_id ) );
-		$this->assertStringContainsString( 'srcset="', get_attachment_image( $attachment_id, 'medium' ) );
-		$this->assertFalse( get_attachment_url( 0 ) );
+		$this->assertSame( $url, nml_get_attachment_url( $attachment_id ) );
+		$this->assertSame( 'Canola in bloom', nml_get_attachment_caption( $attachment_id ) );
+		$this->assertTrue( nml_attachment_is_image( $attachment_id ) );
+		$this->assertFalse( nml_attachment_is_image( $document_id ) );
+		$this->assertStringContainsString( 'srcset="', nml_get_attachment_image( $attachment_id, 'medium' ) );
+		$this->assertFalse( nml_get_attachment_url( 0 ) );
+		$this->assertSame( $this->media_site_id, nml_with_media_site( 'get_current_blog_id' ) );
 		$this->assertSame( $this->content_site_id, get_current_blog_id() );
 	}
 
@@ -1741,7 +1735,7 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		add_filter( 'network-media-library/is_media_site_attachment', $filter, 10, 2 );
 		$is_media = is_media_site_attachment( $local_id );
-		$url      = get_attachment_url( $local_id );
+		$url      = nml_get_attachment_url( $local_id );
 		remove_filter( 'network-media-library/is_media_site_attachment', $filter, 10 );
 
 		$this->assertFalse( $is_media );
@@ -1760,7 +1754,7 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		$html = get_custom_logo();
 
-		$this->assertTrue( has_custom_logo() );
+		$this->assertTrue( nml_has_custom_logo() );
 		$this->assertStringContainsString( '<a href="' . esc_url( home_url( '/' ) ) . '" class="custom-logo-link" rel="home">', $html );
 		$this->assertStringContainsString( 'src="' . esc_url( $url ) . '"', $html );
 		$this->assertStringContainsString( 'class="custom-logo"', $html );
@@ -1805,7 +1799,7 @@ class Test_Rendering extends Multisite_Test_Case {
 	public function test_custom_logo_that_is_not_an_image() {
 		set_theme_mod( 'custom_logo', $this->create_media_document() );
 
-		$this->assertFalse( has_custom_logo() );
+		$this->assertFalse( nml_has_custom_logo() );
 		$this->assertSame( '', get_custom_logo() );
 	}
 
@@ -2131,7 +2125,7 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		return $measure(
 			static function () use ( $posts ) {
-				prime_post_thumbnail_caches( $posts );
+				nml_prime_post_thumbnail_caches( $posts );
 
 				$html = '';
 				foreach ( $posts as $post ) {

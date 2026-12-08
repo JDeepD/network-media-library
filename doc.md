@@ -23,24 +23,63 @@ add_filter( 'network-media-library/ajax_actions', static function ( $actions ) {
 
 Some core functions look up an attachment on the current site before they run any filter, so they return `false` or the wrong data for an attachment on the media site: `wp_get_attachment_url()`, `wp_get_attachment_caption()`, `get_the_post_thumbnail_caption()`, `wp_attachment_is_image()`, `wp_attachment_is()`, `has_custom_logo()`, `wp_get_attachment_link()`, `wp_get_attachment_metadata()`, `get_attached_file()`, `wp_mime_type_icon()`, and `get_post()` or `get_post_meta()` for an attachment. A direct call to `wp_get_attachment_image()` gets the right `src` but no alt text, `srcset` or `sizes`. A direct call to `image_downsize()` for an attachment that has no image on the media site, such as a PDF without a preview, goes on to the current site and can return an unrelated image with the same ID.
 
-Use these functions instead, or call the core function inside `Network_Media_Library\with_media_site()`:
+Use these global functions instead:
 
-* `Network_Media_Library\get_attachment_url( $attachment_id )`
-* `Network_Media_Library\get_attachment_caption( $attachment_id )`. For a featured image caption, read the thumbnail ID on the post's site first: `get_attachment_caption( get_post_thumbnail_id( $post ) )`. Calling `get_the_post_thumbnail_caption()` inside `with_media_site()` looks up the post on the media site.
-* `Network_Media_Library\attachment_is_image( $attachment_id )`
-* `Network_Media_Library\downsize_image( $attachment_id, $size )`
-* `Network_Media_Library\get_attachment_image( $attachment_id, $size, $icon, $attr )`
-* `Network_Media_Library\has_custom_logo( $blog_id )`
-* `Network_Media_Library\prime_post_thumbnail_caches( $posts )` loads the featured images of a list of posts in one batch.
+| Instead of core's | Use |
+| --- | --- |
+| `wp_get_attachment_url( $attachment_id )` | `nml_get_attachment_url( $attachment_id )` |
+| `wp_get_attachment_caption( $attachment_id )` | `nml_get_attachment_caption( $attachment_id )` |
+| `get_the_post_thumbnail_caption( $post )` | `nml_get_attachment_caption( get_post_thumbnail_id( $post ) )` |
+| `wp_attachment_is_image( $attachment_id )`, `wp_attachment_is( 'image', $attachment_id )` | `nml_attachment_is_image( $attachment_id )` |
+| `wp_get_attachment_image( $attachment_id, $size, $icon, $attr )` | `nml_get_attachment_image( $attachment_id, $size, $icon, $attr )` |
+| `image_downsize( $attachment_id, $size )` | `nml_image_downsize( $attachment_id, $size )` |
+| `has_custom_logo( $blog_id )` | `nml_has_custom_logo( $blog_id )` |
+| `update_post_thumbnail_cache()` for posts outside a loop | `nml_prime_post_thumbnail_caches( $posts )`, which loads the featured images of a query or a list of posts in one batch |
+
+For the featured image caption, `get_post_thumbnail_id()` reads the thumbnail ID on the post's site first. Don't call `get_the_post_thumbnail_caption()` inside `nml_with_media_site()`, which looks up the post on the media site.
+
+The other functions have no replacement. Call them inside `nml_with_media_site()`, which runs a callback on the media site:
+
+```php
+$metadata = nml_with_media_site(
+	static function () use ( $attachment_id ) {
+		return wp_get_attachment_metadata( $attachment_id );
+	}
+);
+```
 
 These work without changes: `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`, `get_the_post_thumbnail()`, `the_post_thumbnail()`, the Post Featured Image block, `get_the_post_thumbnail_url()`, `get_custom_logo()` (also for another site from a media site request), images in post content, excerpts and widgets, and the gallery shortcode.
+
+### Enforcing it in a theme
+
+To catch calls to the core functions in a theme, add PHPCS's built-in `Generic.PHP.ForbiddenFunctions` sniff to the theme's `phpcs.xml.dist`. Each `value` is the replacement PHPCS suggests; `null` means the function has no wrapper and should be called inside `nml_with_media_site()`.
+
+```xml
+<rule ref="Generic.PHP.ForbiddenFunctions">
+	<properties>
+		<property name="forbiddenFunctions" type="array">
+			<element key="wp_get_attachment_url" value="nml_get_attachment_url"/>
+			<element key="wp_get_attachment_caption" value="nml_get_attachment_caption"/>
+			<element key="wp_attachment_is_image" value="nml_attachment_is_image"/>
+			<element key="wp_get_attachment_image" value="nml_get_attachment_image"/>
+			<element key="image_downsize" value="nml_image_downsize"/>
+			<element key="has_custom_logo" value="nml_has_custom_logo"/>
+			<element key="wp_get_attachment_metadata" value="null"/>
+			<element key="get_attached_file" value="null"/>
+			<element key="wp_get_attachment_link" value="null"/>
+		</property>
+	</properties>
+</rule>
+```
+
+The sniff can't tell when a call already runs inside `nml_with_media_site()`, so mark those lines with `// phpcs:ignore Generic.PHP.ForbiddenFunctions.Found`.
 
 ## Rendering behavior
 
 * Core first fetches the featured image on the post's site. An empty result keeps the image hidden. The final featured-image markup comes from the media-site render, which reads the shared attachment's alt text and responsive sizes. Filters installed only between `begin_fetch_post_thumbnail_html` and `end_fetch_post_thumbnail_html`, and content-site-specific changes made through `wp_get_attachment_image` or `wp_get_attachment_image_attributes`, apply to the first fetch. Themes should use `post_thumbnail_html` to change the final markup on the post's site.
 * The replacement preserves `loading`, `fetchpriority`, and `decoding` from the first fetch and skips core's second loading calculation.
 * Direct `wp_get_attachment_image_src()` calls for a shared JPEG downsize once on each site. For attachments without an image, such as a PDF without a preview, passing `$icon = true` adds a second media-site downsize during core's icon lookup.
-* Featured images load from the media site in one batch at the first featured image in the main loop, custom `WP_Query` loops (including nested loops), Query Loop, and Latest Posts from WordPress 7.1. Running loops on the same site batch together. Each loop checks its results once, including when a query runs again. Built-in REST post collection queries (`WP_REST_Posts_Controller::get_items()`) also batch-prime featured media links in one trip. Use `prime_post_thumbnail_caches()` for custom REST collections, `foreach` over `get_posts()`, and other lists outside a loop.
+* Featured images load from the media site in one batch at the first featured image in the main loop, custom `WP_Query` loops (including nested loops), Query Loop, and Latest Posts from WordPress 7.1. Running loops on the same site batch together. Each loop checks its results once, including when a query runs again. Built-in REST post collection queries (`WP_REST_Posts_Controller::get_items()`) also batch-prime featured media links in one trip. Use `nml_prime_post_thumbnail_caches()` for custom REST collections, `foreach` over `get_posts()`, and other lists outside a loop.
 * Shared content images get their width and height before core calculates loading attributes. The plugin then generates `srcset` and `sizes` on the media site. This also covers excerpts, widgets, REST `content.rendered`, block templates, and template parts that call `wp_filter_content_tags()`. For `core/media-text` and parallax/repeated `core/cover` blocks with `useFeaturedImage`, alt text is read from the media site. For `core/video` blocks referencing a shared attachment, `width`, `height`, and `aspect-ratio` are populated from media-site metadata.
 * Sites with legacy local uploads must configure `network-media-library/is_media_site_attachment` to return `false` for those IDs. This keeps a local `wp-image-N` class pointing to the local image when the media site has an attachment with the same ID.
 * The content width and height decision filter runs on the content site. For a shared image, the srcset decision filter can run on both sites. The media-site decision governs the generated srcset, and the media-site metadata lookup uses WordPress's object cache.
@@ -115,6 +154,10 @@ The installer defaults to `.wp-tests/` in the checkout. Set `WP_TESTS_DIR` for b
 Network Media Library Extended is a fork of [Network Media Library](https://github.com/humanmade/network-media-library) by [Human Made](https://humanmade.com/), maintained by Jaydeep Das.
 
 Network Media Library originally started life as a fork of the [Multisite Global Media plugin](https://github.com/bueltge/multisite-global-media) by Frank Bültge and Dominik Schilling at [Inpsyde](https://inpsyde.com/), but has since diverged entirely and retains little of the original functionality. Its initial fork was made as part of a client project at Human Made.
+
+### Breaking changes
+
+* The template functions are now global functions with an `nml_` prefix, named after the core function they replace: `nml_get_attachment_url()`, `nml_get_attachment_caption()`, `nml_attachment_is_image()`, `nml_get_attachment_image()`, `nml_image_downsize()` (was `downsize_image()`), `nml_has_custom_logo()`, `nml_prime_post_thumbnail_caches()` and `nml_with_media_site()`. The `Network_Media_Library\` versions were removed without aliases. Filter and action names, `Network_Media_Library\get_site_id()` and `Network_Media_Library\switch_to_media_site()` are unchanged.
 
 ## Alternatives
 

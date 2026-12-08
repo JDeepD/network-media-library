@@ -48,7 +48,7 @@ function should_switch_for_attachment( $attachment_id ): bool {
  * When the media site has no image to return, such as for a PDF without a preview, this returns false and core goes on
  * to downsize the ID on the local site, where it can find an unrelated attachment with the same ID.
  * `wp_get_attachment_image_src()` replaces that result afterwards; code that calls `image_downsize()` directly should
- * call `downsize_image()` instead.
+ * call `nml_image_downsize()` instead.
  *
  * @param array|false  $downsize Whether to short-circuit the image downsize.
  * @param int          $id       Attachment ID for image.
@@ -388,24 +388,6 @@ function get_running_loops(): array {
 	}
 
 	return $queries;
-}
-
-/**
- * Loads the featured images of a set of posts in one batch.
- *
- * Core's `update_post_thumbnail_cache()` looks for every featured image on the current site. This loads featured
- * images from the network media library site with one switch, and local ones from the current site. Featured images
- * in the main loop and in custom loops load automatically when the first one renders. Call this for posts that
- * are rendered outside a loop.
- *
- * @param WP_Query|WP_Post[]|int[] $posts A query, or posts or post IDs on the current site.
- */
-function prime_post_thumbnail_caches( $posts ) {
-	if ( $posts instanceof WP_Query ) {
-		prime_query_thumbnail_caches( [ $posts ] );
-	} else {
-		load_post_thumbnails( get_post_ids( (array) $posts ) );
-	}
 }
 
 /**
@@ -1044,7 +1026,7 @@ function filter_body_class( $classes ) {
 		return $classes;
 	}
 
-	$has_logo = attachment_is_image( $custom_logo_id );
+	$has_logo = nml_attachment_is_image( $custom_logo_id );
 	if ( $has_logo && ! in_array( 'wp-custom-logo', $classes, true ) ) {
 		$classes[] = 'wp-custom-logo';
 	} elseif ( ! $has_logo ) {
