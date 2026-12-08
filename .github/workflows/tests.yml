@@ -10,11 +10,15 @@ permissions:
 
 jobs:
   phpunit:
-    name: PHPUnit (PHP ${{ matrix.php }})
+    name: PHPUnit (PHP ${{ matrix.php }}, MEDIA_TRASH=${{ matrix.media_trash }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
         php: ['7.4', '8.3']
+        media_trash: ['0']
+        include:
+          - php: '8.3'
+            media_trash: '1'
     services:
       mariadb:
         image: mariadb:11.4
@@ -36,6 +40,8 @@ jobs:
       - run: composer install --no-interaction --prefer-dist
       - run: bin/install-wp-tests.sh nml_tests root root "127.0.0.1:${{ job.services.mariadb.ports['3306'] }}" latest
       - run: composer test
+        env:
+          NML_MEDIA_TRASH: ${{ matrix.media_trash }}
 
   phpcs:
     name: PHPCS

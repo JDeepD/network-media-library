@@ -26,24 +26,37 @@ function get_cross_site_media_origin(): int {
 /**
  * Checks whether the deletion policy permits removing a shared attachment from another site.
  *
+ * Returns false if a policy callback re-enters this check.
+ *
  * @param int $attachment_id The attachment ID on the media site.
  * @param int $user_id       The user ID.
  * @param int $origin_site_id The originating site ID.
  * @return bool Whether the cross-site deletion policy allows the operation.
  */
 function allows_cross_site_attachment_deletion( int $attachment_id, int $user_id, int $origin_site_id ): bool {
-	/**
-	 * Filters whether to allow deleting or trashing a shared attachment from another site.
-	 *
-	 * Runs in the media-site context. A capability check still requires the user's
-	 * WordPress deletion capabilities on the originating site.
-	 *
-	 * @param bool $allowed        Whether to allow removal. Default false.
-	 * @param int  $attachment_id  The attachment ID on the media site.
-	 * @param int  $user_id        The user being checked, or the current user for direct deletion. Zero when logged out.
-	 * @param int  $origin_site_id The originating site ID.
-	 */
-	return true === apply_filters( 'network-media-library/allow_delete', false, $attachment_id, $user_id, $origin_site_id );
+	static $checking = false;
+
+	if ( $checking ) {
+		return false;
+	}
+
+	$checking = true;
+	try {
+		/**
+		 * Filters whether to allow deleting or trashing a shared attachment from another site.
+		 *
+		 * Runs in the media-site context. A capability check still requires the user's
+		 * WordPress deletion capabilities on the originating site.
+		 *
+		 * @param bool $allowed        Whether to allow removal. Default false.
+		 * @param int  $attachment_id  The attachment ID on the media site.
+		 * @param int  $user_id        The user being checked, or the current user for direct deletion. Zero when logged out.
+		 * @param int  $origin_site_id The originating site ID.
+		 */
+		return true === apply_filters( 'network-media-library/allow_delete', false, $attachment_id, $user_id, $origin_site_id );
+	} finally {
+		$checking = false;
+	}
 }
 
 /**
@@ -128,5 +141,35 @@ function protect_shared_attachment( $result, WP_Post $post ) {
 
 	return $result;
 }
-add_filter( 'pre_delete_attachment', __NAMESPACE__ . '\\protect_shared_attachment', 10, 2 );
-add_filter( 'pre_trash_post', __NAMESPACE__ . '\\protect_shared_attachment', 10, 2 );
+add_filter( 'pre_delete_attachment', __NAMESPACE__ . '\\protect_shared_attachment', 0, 2 );
+add_filter( 'pre_trash_post', __NAMESPACE__ . '\\protect_shared_attachment', 0, 2 );
+
+/**
+ * Preserves the stored status when a cross-site update tries to remove an attachment.
+ *
+ * @param array $data    Processed attachment data to write.
+ * @param array $postarr Sanitized input, including the ID for an update.
+ * @return array Attachment data to write.
+ */
+function protect_shared_attachment_status( array $data, array $postarr ): array {
+	if ( empty( $postarr['ID'] ) || ! in_array( $data['post_status'], [ 'auto-draft', 'trash' ], true ) ) {
+		return $data;
+	}
+
+	$origin_site_id = get_cross_site_media_origin();
+	if ( ! $origin_site_id ) {
+		return $data;
+	}
+
+	$attachment = get_post( (int) $postarr['ID'] );
+	if ( ! $attachment || 'attachment' !== $attachment->post_type || $attachment->post_status === $data['post_status'] ) {
+		return $data;
+	}
+
+	if ( 'auto-draft' === $data['post_status'] || ! allows_cross_site_attachment_deletion( $attachment->ID, get_current_user_id(), $origin_site_id ) ) {
+		$data['post_status'] = $attachment->post_status;
+	}
+
+	return $data;
+}
+add_filter( 'wp_insert_attachment_data', __NAMESPACE__ . '\\protect_shared_attachment_status', 10, 2 );

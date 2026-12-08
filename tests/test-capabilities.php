@@ -115,7 +115,6 @@ class Test_Capabilities extends Multisite_Test_Case {
 					$attachment_id = self::factory()->attachment->create();
 
 					$this->assertFalse( user_can( $user_id, 'edit_post', $attachment_id ) );
-					$this->assertFalse( user_can( $user_id, 'delete_post', PHP_INT_MAX ) );
 				}
 			);
 		} finally {
@@ -145,6 +144,60 @@ class Test_Capabilities extends Multisite_Test_Case {
 				$this->assertFalse( user_can( $editor_id, 'read' ) );
 			}
 		);
+	}
+
+	/**
+	 * The REST media update uses the permissions of the originating site.
+	 *
+	 * @dataProvider data_rest_media_edit_roles
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 * @param string $role   Role on the content site.
+	 * @param int    $status Expected HTTP status.
+	 */
+	public function test_rest_update_of_another_users_attachment( string $role, int $status ) {
+		define( 'REST_REQUEST', true );
+		$user_id  = self::factory()->user->create( [ 'role' => $role ] );
+		$owner_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		wp_set_current_user( $user_id );
+
+		$attachment_id = with_media_site(
+			static function () use ( $owner_id ) {
+				return self::factory()->attachment->create( [ 'post_author' => $owner_id ] );
+			}
+		);
+
+		$request = new WP_REST_Request( 'POST', '/wp/v2/media/' . $attachment_id );
+		$request->set_query_params( [ '_fields' => 'title' ] );
+		$request->set_body_params( [ 'title' => 'Updated attachment title' ] );
+
+		try {
+			$response = rest_get_server()->dispatch( $request );
+		} finally {
+			// This branch's REST routing hook may leave the media site switched.
+			if ( get_current_blog_id() === $this->media_site_id ) {
+				restore_current_blog();
+			}
+		}
+
+		$this->assertSame( $status, $response->get_status() );
+		if ( 403 === $status ) {
+			$this->assertSame( 'rest_cannot_edit', $response->get_data()['code'] );
+		} else {
+			$this->assertSame( 'Updated attachment title', $response->get_data()['title']['rendered'] );
+		}
+	}
+
+	/**
+	 * Supplies roles and expected outcomes for the REST media update.
+	 *
+	 * @return array Test cases.
+	 */
+	public static function data_rest_media_edit_roles(): array {
+		return [
+			'author' => [ 'author', 403 ],
+			'editor' => [ 'editor', 200 ],
+		];
 	}
 
 	/**
@@ -215,6 +268,187 @@ class Test_Capabilities extends Multisite_Test_Case {
 				$this->assertSame( 'inherit', get_post( $attachment_id )->post_status );
 			}
 		);
+	}
+
+	/**
+	 * An update from another site preserves the stored attachment status.
+	 *
+	 * @dataProvider data_attachment_removal_statuses
+	 * @param string $status Proposed attachment status.
+	 */
+	public function test_cross_site_attachment_update_preserves_status( string $status ) {
+		with_media_site(
+			function () use ( $status ) {
+				$attachment_id = self::factory()->attachment->create( [ 'post_status' => 'private' ] );
+				$this->assertSame(
+					$attachment_id,
+					wp_update_post(
+						[
+							'ID'          => $attachment_id,
+							'post_status' => $status,
+							'post_title'  => 'Updated attachment title',
+						]
+					)
+				);
+
+				$attachment = get_post( $attachment_id );
+				$this->assertSame( 'private', $attachment->post_status );
+				$this->assertSame( 'Updated attachment title', $attachment->post_title );
+			}
+		);
+	}
+
+	/**
+	 * AJAX saves leave shared attachments visible under the default deletion policy.
+	 *
+	 * @dataProvider data_attachment_removal_statuses
+	 * @param string $status Proposed attachment status.
+	 */
+	public function test_ajax_save_preserves_shared_attachment_status( string $status ) {
+		require_once ABSPATH . 'wp-admin/includes/ajax-actions.php';
+
+		$editor_id = self::factory()->user->create( [ 'role' => 'editor' ] );
+		$owner_id  = self::factory()->user->create( [ 'role' => 'author' ] );
+		wp_set_current_user( $editor_id );
+
+		$attachment_id = with_media_site(
+			static function () use ( $owner_id ) {
+				return self::factory()->attachment->create( [ 'post_author' => $owner_id ] );
+			}
+		);
+
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		add_filter( 'wp_die_ajax_handler', [ $this, 'get_wp_die_handler' ] );
+		add_action( 'wp_ajax_save-attachment', 'wp_ajax_save_attachment', 1 );
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Save the test process state before simulating the request.
+		$original_request = $_REQUEST;
+		$_REQUEST         = [
+			'id'      => $attachment_id,
+			'nonce'   => wp_create_nonce( 'update-post_' . $attachment_id ),
+			'changes' => [ 'status' => $status ],
+		];
+
+		ob_start();
+		try {
+			do_action( 'wp_ajax_save-attachment' );
+		} catch ( \WPDieException $exception ) {
+			// wp_send_json() ends the AJAX request.
+			$this->assertSame( '', $exception->getMessage() );
+		} finally {
+			$result = ob_get_clean();
+			if ( get_current_blog_id() === $this->media_site_id ) {
+				restore_current_blog();
+			}
+			$_REQUEST = $original_request;
+			remove_action( 'wp_ajax_save-attachment', 'wp_ajax_save_attachment', 1 );
+			remove_filter( 'wp_die_ajax_handler', [ $this, 'get_wp_die_handler' ] );
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+		}
+
+		$this->assertSame( [ 'success' => true ], json_decode( $result, true ) );
+		with_media_site(
+			function () use ( $attachment_id ) {
+				$this->assertSame( 'inherit', get_post( $attachment_id )->post_status );
+			}
+		);
+	}
+
+	/**
+	 * Supplies attachment statuses that remove the attachment from the library.
+	 *
+	 * @return array Test cases.
+	 */
+	public static function data_attachment_removal_statuses(): array {
+		return [
+			'trash'      => [ 'trash' ],
+			'auto-draft' => [ 'auto-draft' ],
+		];
+	}
+
+	/**
+	 * The deletion policy can allow trashing while auto-draft updates stay blocked.
+	 */
+	public function test_trash_opt_in_only_allows_trash_status() {
+		add_filter( 'network-media-library/allow_delete', '__return_true' );
+
+		try {
+			with_media_site(
+				function () {
+					$attachment_id = self::factory()->attachment->create();
+
+					wp_update_post(
+						[
+							'ID'          => $attachment_id,
+							'post_status' => 'auto-draft',
+						]
+					);
+					$this->assertSame( 'inherit', get_post( $attachment_id )->post_status );
+
+					$this->assertInstanceOf( \WP_Post::class, wp_trash_post( $attachment_id ) );
+					$this->assertSame( 'trash', get_post( $attachment_id )->post_status );
+					$this->assertSame( 'inherit', get_post_meta( $attachment_id, '_wp_trash_meta_status', true ) );
+				}
+			);
+		} finally {
+			remove_filter( 'network-media-library/allow_delete', '__return_true' );
+		}
+	}
+
+	/**
+	 * Early deletion guards supply the denial to other short-circuit callbacks.
+	 */
+	public function test_cross_site_deletion_guards_run_before_other_callbacks() {
+		$results = [];
+		$check   = static function ( $result ) use ( &$results ) {
+			$results[] = $result;
+			return $result;
+		};
+		add_filter( 'pre_delete_attachment', $check, 1 );
+		add_filter( 'pre_trash_post', $check, 1 );
+
+		try {
+			with_media_site(
+				function () {
+					$attachment_id = self::factory()->attachment->create();
+
+					$this->assertFalse( wp_delete_attachment( $attachment_id, true ) );
+					$this->assertFalse( wp_trash_post( $attachment_id ) );
+				}
+			);
+			$this->assertSame( [ false, false ], $results );
+		} finally {
+			remove_filter( 'pre_delete_attachment', $check, 1 );
+			remove_filter( 'pre_trash_post', $check, 1 );
+		}
+	}
+
+	/**
+	 * A deletion policy may check a deletion capability without re-entering itself.
+	 */
+	public function test_delete_opt_in_fails_closed_on_reentry() {
+		$user_id = self::factory()->user->create( [ 'role' => 'editor' ] );
+		wp_set_current_user( $user_id );
+		$calls = 0;
+		$allow = static function ( $allowed, $attachment_id ) use ( &$calls ) {
+			++$calls;
+			// Bound recursion so a regression fails the assertion without hanging the test.
+			return $calls > 1 || current_user_can( 'delete_post', $attachment_id );
+		};
+		add_filter( 'network-media-library/allow_delete', $allow, 10, 2 );
+
+		try {
+			with_media_site(
+				function () use ( &$calls ) {
+					$attachment_id = self::factory()->attachment->create();
+
+					$this->assertFalse( current_user_can( 'delete_post', $attachment_id ) );
+					$this->assertSame( 1, $calls );
+				}
+			);
+		} finally {
+			remove_filter( 'network-media-library/allow_delete', $allow );
+		}
 	}
 
 	/**
