@@ -43,6 +43,53 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
+	 * The AJAX list is customizable after the mu-plugin has loaded.
+	 */
+	public function test_late_ajax_filter_and_header_crop_registration() {
+		$callback = 'Network_Media_Library\\switch_to_media_site';
+
+		$this->assertSame( 0, has_action( 'wp_ajax_nml-test-extension', $callback ) );
+		$this->assertSame( 0, has_action( 'wp_ajax_custom-header-crop', $callback ) );
+		$this->assertFalse( has_action( 'wp_ajax_assign_wp_user_avatars_media', $callback ) );
+	}
+
+	/**
+	 * Header cropping requires the originating site's theme permission.
+	 */
+	public function test_header_crop_uses_content_site_theme_permission() {
+		$editor = self::factory()->user->create( [ 'role' => 'administrator' ] );
+		$reader = self::factory()->user->create( [ 'role' => 'subscriber' ] );
+		add_user_to_blog( $this->media_site_id, $reader, 'administrator' );
+		$check = function () use ( $editor, $reader ) {
+			$this->assertSame( $this->media_site_id, get_current_blog_id() );
+			$this->assertTrue( user_can( $editor, 'edit_theme_options' ) );
+			$this->assertFalse( user_can( $reader, 'edit_theme_options' ) );
+		};
+
+		add_action( 'wp_ajax_custom-header-crop', $check );
+		try {
+			do_action( 'wp_ajax_custom-header-crop' );
+		} finally {
+			if ( get_current_blog_id() === $this->media_site_id ) {
+				restore_current_blog();
+			}
+			remove_action( 'wp_ajax_custom-header-crop', $check );
+		}
+	}
+
+	/**
+	 * The media modal does not query by a parent ID from the content site.
+	 */
+	public function test_query_attachments_ajax_ignores_local_parent() {
+		$user_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		wp_set_current_user( $user_id );
+		$_REQUEST['query'] = [ 'post_parent' => 999 ];
+		$query             = $this->get_ajax_attachment_query();
+
+		$this->assertArrayNotHasKey( 'post_parent', $query );
+	}
+
+	/**
 	 * Core's AJAX library exposes private media only to roles that can query it.
 	 *
 	 * @dataProvider data_ajax_attachment_query_roles

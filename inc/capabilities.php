@@ -113,7 +113,8 @@ function allow_media_library_access( array $caps, string $cap, int $user_id, arr
 	$attachment_cap = in_array( $cap, [ 'read_post', 'edit_post', 'delete_post' ], true );
 	$media_cap      = 'upload_files' === $cap
 		|| ( 'edit_posts' === $cap && $media_collection )
-		|| ( 'read_private_posts' === $cap && doing_action( 'wp_ajax_query-attachments' ) );
+		|| ( 'read_private_posts' === $cap && doing_action( 'wp_ajax_query-attachments' ) )
+		|| ( 'edit_theme_options' === $cap && doing_action( 'wp_ajax_custom-header-crop' ) );
 
 	if ( ( ! $attachment_cap && ! $media_cap ) || in_array( 'do_not_allow', $caps, true ) ) {
 		return $caps;

@@ -523,12 +523,16 @@ class Test_Capabilities extends Multisite_Test_Case {
 	}
 
 	/**
-	 * AJAX saves leave shared attachments visible under the default deletion policy.
+	 * AJAX saves ignore local parent IDs and protect shared attachments from removal.
 	 *
-	 * @dataProvider data_attachment_removal_statuses
-	 * @param string $status Proposed attachment status.
+	 * @dataProvider data_ajax_attachment_changes
+	 * @param string|null $status Proposed attachment status, or null for a parent-only update.
 	 */
-	public function test_ajax_save_preserves_shared_attachment_status( string $status ) {
+	public function test_ajax_save_preserves_shared_attachment_status( ?string $status ) {
+		if ( null !== $status && ! MEDIA_TRASH ) {
+			$this->markTestSkipped( 'Core only accepts AJAX attachment status changes with MEDIA_TRASH enabled.' );
+		}
+
 		require_once ABSPATH . 'wp-admin/includes/ajax-actions.php';
 
 		$editor_id = self::factory()->user->create( [ 'role' => 'editor' ] );
@@ -550,8 +554,14 @@ class Test_Capabilities extends Multisite_Test_Case {
 		$_REQUEST         = [
 			'id'      => $attachment_id,
 			'nonce'   => wp_create_nonce( 'update-post_' . $attachment_id ),
-			'changes' => [ 'status' => $status ],
+			'changes' => [
+				'parent' => 99999,
+			],
 		];
+
+		if ( null !== $status ) {
+			$_REQUEST['changes']['status'] = $status;
+		}
 
 		ob_start();
 		try {
@@ -573,6 +583,7 @@ class Test_Capabilities extends Multisite_Test_Case {
 		$this->assertSame( [ 'success' => true ], json_decode( $result, true ) );
 		with_media_site(
 			function () use ( $attachment_id ) {
+				$this->assertSame( 0, (int) get_post( $attachment_id )->post_parent );
 				$this->assertSame( 'inherit', get_post( $attachment_id )->post_status );
 			}
 		);
@@ -588,6 +599,15 @@ class Test_Capabilities extends Multisite_Test_Case {
 			'trash'      => [ 'trash' ],
 			'auto-draft' => [ 'auto-draft' ],
 		];
+	}
+
+	/**
+	 * Includes a parent-only AJAX save, which runs in both Trash configurations.
+	 *
+	 * @return array Proposed status changes.
+	 */
+	public static function data_ajax_attachment_changes(): array {
+		return [ 'parent only' => [ null ] ] + self::data_attachment_removal_statuses();
 	}
 
 	/**

@@ -7,8 +7,17 @@ Reference material for the plugin. For installation and setup, see the [readme](
 * `network-media-library/site_id` sets the media site ID. Default `2`.
 * `network-media-library/is_media_site_attachment` decides whether an attachment ID belongs to the media site. Outside the media site, every attachment ID is treated as a media-site attachment by default. If a site still uses attachments uploaded to it before the plugin was installed, return `false` for those IDs so they're rendered from that site. This runs for every image, so keep it cheap.
 * `network-media-library/allow_delete` overrides the deletion policy for requests from another site. See [Deleting attachments](#deleting-attachments).
-* `network-media-library/ajax_actions` changes the list of authenticated AJAX actions that switch to the media site (without the `wp_ajax_` prefix). Register it before the plugin loads, for example in an earlier mu-plugin loader.
+* `network-media-library/ajax_actions` changes the list of authenticated AJAX actions that switch to the media site (without the `wp_ajax_` prefix). Register it before the default priority of `plugins_loaded`. Regular plugins can register it from their main plugin file.
 * `network-media-library/rest_routes` changes the list of REST route prefixes that switch to the media site.
+
+WP User Avatars can opt in to shared media through the AJAX switch list.
+
+```php
+add_filter( 'network-media-library/ajax_actions', static function ( $actions ) {
+	$actions[] = 'assign_wp_user_avatars_media';
+	return $actions;
+} );
+```
 
 ## Template functions
 
@@ -73,7 +82,6 @@ Explicitly supported plugins:
 
 * [Advanced Custom Fields](https://wordpress.org/plugins/advanced-custom-fields/)
 * [Regenerate Thumbnails](https://wordpress.org/plugins/regenerate-thumbnails/)
-* [WP User Avatars](https://wordpress.org/plugins/wp-user-avatars/)
 
 ACF Image, File and Gallery fields resolve shared media. For readable attachments, REST standard uses the configured return format. In REST light, Image and File use their configured formats and Gallery returns IDs. Use the site ownership filter for older attachments stored locally. A gallery with both local and shared attachments keeps the saved IDs when edited and displays an empty control. Gallery sidebar updates and sorting operate on attachments from one site per request.
 
