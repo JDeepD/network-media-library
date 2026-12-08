@@ -1,5 +1,9 @@
 # Network Media Library Extended
 
+<a href="https://playground.wordpress.net/?blueprint-url=https://raw.githubusercontent.com/JDeepD/network-media-library-extended/master/.wordpress-org/blueprints/blueprint.json"><img src="https://raw.githubusercontent.com/WordPress/action-wp-playground-pr-preview/refs/heads/main/assets/playground-preview-button.svg" alt="Try it in WordPress Playground" width="220"></a>
+
+The demo is a multisite network with a Media Library site (ID 2), a News site, and two sample images; it opens on the News site's Media screen.
+
 Network Media Library Extended is a fork of [Network Media Library](https://github.com/humanmade/network-media-library) by [Human Made](https://humanmade.com/). It is a WordPress Multisite plugin that gives every site on the network one shared media library.
 
 All media is stored on one central site, the media site. Other sites upload to it and use its attachments directly. Nothing is copied or synchronised, so each file exists once.

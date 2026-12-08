@@ -1,0 +1,70 @@
+{
+	"$schema": "https://playground.wordpress.net/blueprint-schema.json",
+	"meta": {
+		"title": "Network Media Library Extended demo",
+		"description": "A multisite network with a shared media library: site 2 is the media site and the News site uses its attachments.",
+		"author": "JDeepD",
+		"categories": [
+			"Media",
+			"Multisite"
+		]
+	},
+	"landingPage": "/news/wp-admin/upload.php",
+	"preferredVersions": {
+		"php": "8.3",
+		"wp": "latest"
+	},
+	"steps": [
+		{
+			"step": "enableMultisite"
+		},
+		{
+			"step": "wp-cli",
+			"command": "wp site create --slug=media --title='Media Library'"
+		},
+		{
+			"step": "wp-cli",
+			"command": "wp site create --slug=news --title='News'"
+		},
+		{
+			"step": "writeFile",
+			"path": "/tmp/canola.jpg",
+			"data": {
+				"resource": "url",
+				"url": "https://raw.githubusercontent.com/WordPress/wordpress-develop/trunk/tests/phpunit/data/images/canola.jpg"
+			}
+		},
+		{
+			"step": "writeFile",
+			"path": "/tmp/sugarloaf-mountain.jpg",
+			"data": {
+				"resource": "url",
+				"url": "https://raw.githubusercontent.com/WordPress/wordpress-develop/trunk/tests/phpunit/data/images/sugarloaf-mountain.jpg"
+			}
+		},
+		{
+			"step": "runPHP",
+			"code": "<?php\nrequire '/wordpress/wp-load.php';\nrequire_once ABSPATH . 'wp-admin/includes/file.php';\nrequire_once ABSPATH . 'wp-admin/includes/media.php';\nrequire_once ABSPATH . 'wp-admin/includes/image.php';\n\nwp_set_current_user( 1 );\n\nswitch_to_blog( 2 );\n$ids = array();\nforeach ( array( 'canola.jpg' => 'Canola field', 'sugarloaf-mountain.jpg' => 'Sugarloaf Mountain' ) as $file => $title ) {\n\t$ids[] = media_handle_sideload( array( 'name' => $file, 'tmp_name' => '/tmp/' . $file ), 0, $title );\n}\nrestore_current_blog();\n\nswitch_to_blog( 3 );\n$post_id = wp_insert_post( array(\n\t'post_title'   => 'Hello from the shared media library',\n\t'post_content' => '<!-- wp:paragraph --><p>This post lives on the News site. Its featured image is stored on the Media Library site.</p><!-- /wp:paragraph -->',\n\t'post_status'  => 'publish',\n\t'post_author'  => 1,\n) );\n// The featured image ID refers to the media site's attachment.\nupdate_post_meta( $post_id, '_thumbnail_id', $ids[0] );\nrestore_current_blog();\n"
+		},
+		{
+			"step": "installPlugin",
+			"pluginData": {
+				"resource": "git:directory",
+				"url": "https://github.com/JDeepD/network-media-library-extended",
+				"ref": "master",
+				"refType": "branch"
+			},
+			"options": {
+				"activate": false,
+				"targetFolderName": "network-media-library-extended"
+			}
+		},
+		{
+			"step": "wp-cli",
+			"command": "wp plugin activate network-media-library-extended --network"
+		},
+		{
+			"step": "login"
+		}
+	]
+}
