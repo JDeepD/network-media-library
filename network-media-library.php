@@ -26,6 +26,7 @@
  * License URI: ./LICENSE
  * Text Domain: network-media-library
  * Domain Path: /languages
+ * Requires at least: 5.5
  * Requires PHP: 7.0
  */
 
