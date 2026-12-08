@@ -30,6 +30,8 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+defined( 'ABSPATH' ) || exit;
+
 /**
  * Retrieves the URL for an attachment from the site that stores it.
  *

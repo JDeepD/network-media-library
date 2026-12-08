@@ -11,6 +11,8 @@ namespace Network_Media_Library;
 
 use WP_Post;
 
+defined( 'ABSPATH' ) || exit;
+
 /**
  * A class which handles saving the post's featured image ID.
  *

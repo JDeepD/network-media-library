@@ -14,6 +14,8 @@ use WP;
 use WP_Post;
 use WP_Query;
 
+defined( 'ABSPATH' ) || exit;
+
 /**
  * Object cache group used for cached media-site metadata.
  *

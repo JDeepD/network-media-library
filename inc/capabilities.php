@@ -11,6 +11,8 @@ namespace Network_Media_Library;
 
 use WP_Post;
 
+defined( 'ABSPATH' ) || exit;
+
 /**
  * Gets the originating site ID when a request has switched to the shared media site.
  *

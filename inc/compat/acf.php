@@ -9,6 +9,8 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+defined( 'ABSPATH' ) || exit;
+
 /**
  * A class which encapsulates the filtering of ACF field values.
  */
