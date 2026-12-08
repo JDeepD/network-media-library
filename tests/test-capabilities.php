@@ -147,6 +147,61 @@ class Test_Capabilities extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Block editor media collections use the originating site's edit context capability.
+	 *
+	 * @dataProvider data_rest_media_read_roles
+	 * @param string $role        Role on the content site.
+	 * @param int    $collection  Expected HTTP status for the edit-context collection.
+	 * @param int    $own         Expected HTTP status for the user's own private media.
+	 * @param int    $others      Expected HTTP status for another user's private media.
+	 */
+	public function test_rest_media_reads_use_originating_role( string $role, int $collection, int $own, int $others ) {
+		$user_id  = self::factory()->user->create( [ 'role' => $role ] );
+		$other_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		$this->assertFalse( is_user_member_of_blog( $user_id, $this->media_site_id ) );
+		wp_set_current_user( $user_id );
+
+		list( $own_id, $other_attachment_id ) = with_media_site(
+			static function () use ( $user_id, $other_id ) {
+				return [
+					self::factory()->attachment->create( [
+						'post_author' => $user_id,
+						'post_status' => 'private',
+					] ),
+					self::factory()->attachment->create( [
+						'post_author' => $other_id,
+						'post_status' => 'private',
+					] ),
+				];
+			}
+		);
+
+		$request = new WP_REST_Request( 'GET', '/wp/v2/media' );
+		$request->set_query_params( [
+			'context' => 'edit',
+			'_fields' => 'id',
+		] );
+		$this->assertSame( $collection, rest_do_request( $request )->get_status() );
+
+		$this->assertSame( $own, rest_do_request( '/wp/v2/media/' . $own_id )->get_status() );
+		$this->assertSame( $others, rest_do_request( '/wp/v2/media/' . $other_attachment_id )->get_status() );
+	}
+
+	/**
+	 * Supplies the same role boundaries as single-site REST media.
+	 *
+	 * @return array Content site roles and expected response statuses.
+	 */
+	public static function data_rest_media_read_roles(): array {
+		return [
+			'editor'      => [ 'editor', 200, 200, 200 ],
+			'author'      => [ 'author', 200, 200, 403 ],
+			'contributor' => [ 'contributor', 200, 200, 403 ],
+			'subscriber'  => [ 'subscriber', 403, 200, 403 ],
+		];
+	}
+
+	/**
 	 * The REST media update uses the permissions of the originating site.
 	 *
 	 * @dataProvider data_rest_media_edit_roles
@@ -171,14 +226,7 @@ class Test_Capabilities extends Multisite_Test_Case {
 		$request->set_query_params( [ '_fields' => 'title' ] );
 		$request->set_body_params( [ 'title' => 'Updated attachment title' ] );
 
-		try {
-			$response = rest_get_server()->dispatch( $request );
-		} finally {
-			// This branch's REST routing hook may leave the media site switched.
-			if ( get_current_blog_id() === $this->media_site_id ) {
-				restore_current_blog();
-			}
-		}
+		$response = rest_get_server()->dispatch( $request );
 
 		$this->assertSame( $status, $response->get_status() );
 		if ( 403 === $status ) {
@@ -228,14 +276,7 @@ class Test_Capabilities extends Multisite_Test_Case {
 		$request = new WP_REST_Request( 'DELETE', '/wp/v2/media/' . $attachment_id );
 		$request->set_query_params( [ 'force' => true ] );
 
-		try {
-			$response = rest_get_server()->dispatch( $request );
-		} finally {
-			// Restore the blog if the REST routing hook left it switched.
-			if ( get_current_blog_id() === $this->media_site_id ) {
-				restore_current_blog();
-			}
-		}
+		$response = rest_get_server()->dispatch( $request );
 
 		$this->assertSame( 403, $response->get_status() );
 		$this->assertSame( 'rest_cannot_delete', $response->get_data()['code'] );
@@ -468,12 +509,16 @@ class Test_Capabilities extends Multisite_Test_Case {
 	}
 
 	/**
-	 * AJAX saves leave shared attachments visible under the default deletion policy.
+	 * AJAX saves ignore local parent IDs and protect shared attachments from removal.
 	 *
-	 * @dataProvider data_attachment_removal_statuses
-	 * @param string $status Proposed attachment status.
+	 * @dataProvider data_ajax_attachment_changes
+	 * @param string|null $status Proposed attachment status, or null for a parent-only update.
 	 */
-	public function test_ajax_save_preserves_shared_attachment_status( string $status ) {
+	public function test_ajax_save_preserves_shared_attachment_status( ?string $status ) {
+		if ( null !== $status && ! MEDIA_TRASH ) {
+			$this->markTestSkipped( 'Core only accepts AJAX attachment status changes with MEDIA_TRASH enabled.' );
+		}
+
 		require_once ABSPATH . 'wp-admin/includes/ajax-actions.php';
 
 		$editor_id = self::factory()->user->create( [ 'role' => 'editor' ] );
@@ -495,8 +540,14 @@ class Test_Capabilities extends Multisite_Test_Case {
 		$_REQUEST         = [
 			'id'      => $attachment_id,
 			'nonce'   => wp_create_nonce( 'update-post_' . $attachment_id ),
-			'changes' => [ 'status' => $status ],
+			'changes' => [
+				'parent' => 99999,
+			],
 		];
+
+		if ( null !== $status ) {
+			$_REQUEST['changes']['status'] = $status;
+		}
 
 		ob_start();
 		try {
@@ -518,6 +569,7 @@ class Test_Capabilities extends Multisite_Test_Case {
 		$this->assertSame( [ 'success' => true ], json_decode( $result, true ) );
 		with_media_site(
 			function () use ( $attachment_id ) {
+				$this->assertSame( 0, (int) get_post( $attachment_id )->post_parent );
 				$this->assertSame( 'inherit', get_post( $attachment_id )->post_status );
 			}
 		);
@@ -533,6 +585,15 @@ class Test_Capabilities extends Multisite_Test_Case {
 			'trash'      => [ 'trash' ],
 			'auto-draft' => [ 'auto-draft' ],
 		];
+	}
+
+	/**
+	 * Includes a parent-only AJAX save, which runs in both Trash configurations.
+	 *
+	 * @return array Proposed status changes.
+	 */
+	public static function data_ajax_attachment_changes(): array {
+		return [ 'parent only' => [ null ] ] + self::data_attachment_removal_statuses();
 	}
 
 	/**

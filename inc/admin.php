@@ -40,7 +40,7 @@ function register_ajax_switches() {
 	/**
 	 * Filters the authenticated admin-ajax actions that switch to the media site.
 	 *
-	 * Register the filter before Network Media Library loads.
+	 * Register the filter before plugins_loaded at the default priority.
 	 *
 	 * @param string[] $ajax_actions Action names without the wp_ajax_ prefix.
 	 */
@@ -56,9 +56,9 @@ function register_ajax_switches() {
 			'image-editor',
 			'imgedit-preview',
 			'crop-image',
+			'custom-header-crop',
 			'query-attachments',
 			'send-attachment-to-editor',
-			'assign_wp_user_avatars_media',
 		]
 	);
 
@@ -66,11 +66,69 @@ function register_ajax_switches() {
 		add_action( 'wp_ajax_' . $ajax_action, __NAMESPACE__ . '\switch_to_media_site', 0 );
 	}
 }
-register_ajax_switches();
+add_action( 'plugins_loaded', __NAMESPACE__ . '\register_ajax_switches' );
 
 // Allow attachments to be uploaded without a corresponding post on the network media library site.
 add_action( 'load-async-upload.php', __NAMESPACE__ . '\prevent_attaching', 0 );
 add_action( 'wp_ajax_upload-attachment', __NAMESPACE__ . '\prevent_attaching', 0 );
+
+/**
+ * Uploads a file submitted through the built-in HTML form.
+ */
+function handle_browser_upload() {
+	// The nonce is checked before processing the upload.
+	// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Identify the upload form submission.
+	if ( is_media_site() || ! isset( $_POST['html-upload'] ) || empty( $_FILES ) ) {
+		return;
+	}
+
+	if ( ! current_user_can( 'upload_files' ) ) {
+		wp_die( esc_html__( 'Sorry, you are not allowed to upload files.' ) );
+	}
+
+	check_admin_referer( 'media-form' );
+	prevent_attaching();
+	$upload_id = with_media_site(
+		static function () {
+			return media_handle_upload( 'async-upload', 0 );
+		}
+	);
+
+	if ( is_wp_error( $upload_id ) ) {
+		wp_die( esc_html( $upload_id->get_error_message() ) );
+	}
+
+	wp_safe_redirect( admin_url( 'upload.php' ) );
+	exit;
+}
+add_action( 'load-media-new.php', __NAMESPACE__ . '\handle_browser_upload', 0 );
+
+/**
+ * Keeps a content site's parent ID out of attachment updates.
+ */
+function clear_ajax_attachment_parent() {
+	// Core verifies the attachment nonce before applying the remaining changes.
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Drop the parent from the request.
+	if ( get_cross_site_media_origin() && isset( $_REQUEST['changes']['parent'] ) ) {
+		unset( $_REQUEST['changes']['parent'] );
+	}
+}
+add_action( 'wp_ajax_save-attachment', __NAMESPACE__ . '\clear_ajax_attachment_parent', 1 );
+
+/**
+ * Keeps a content site's parent ID out of the shared attachment query.
+ *
+ * @param array $query Attachment query arguments.
+ * @return array Attachment query arguments.
+ */
+function filter_ajax_attachment_query( array $query ): array {
+	if ( get_cross_site_media_origin() ) {
+		unset( $query['post_parent'] );
+	}
+
+	return $query;
+}
+add_filter( 'ajax_query_attachments_args', __NAMESPACE__ . '\filter_ajax_attachment_query' );
 
 /**
  * Redirects Media screen requests on non-media sites to grid mode.

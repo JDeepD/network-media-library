@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+use WP_Block;
 use WP_HTML_Tag_Processor;
 use WP_Post;
 use WP_Query;
@@ -456,6 +457,31 @@ function load_post_thumbnails( array $post_ids ) {
 }
 
 /**
+ * Runs core's enabled Image block lightbox renderer on the attachment's site.
+ *
+ * @param string   $content  Rendered block HTML.
+ * @param array    $block    Parsed block.
+ * @param WP_Block $instance Block instance.
+ * @return string Rendered block HTML.
+ */
+function filter_image_block_lightbox( string $content, array $block, WP_Block $instance ): string {
+	$attachment_id = (int) ( $block['attrs']['id'] ?? 0 );
+
+	// Core registers its callback for each Image block with an enabled lightbox.
+	if ( should_switch_for_attachment( $attachment_id )
+		&& remove_filter( 'render_block_core/image', 'block_core_image_render_lightbox', 15 ) ) {
+		return with_media_site(
+			static function () use ( $content, $block, $instance ) {
+				return block_core_image_render_lightbox( $content, $block, $instance );
+			}
+		);
+	}
+
+	return $content;
+}
+add_filter( 'render_block_core/image', __NAMESPACE__ . '\filter_image_block_lightbox', 14, 3 );
+
+/**
  * Filters the default gallery shortcode output so it shows media from the network media library site.
  *
  * A gallery that lists its attachments renders on the local site when the `network-media-library/is_media_site_attachment`
@@ -468,25 +494,23 @@ function load_post_thumbnails( array $post_ids ) {
  * @return string The gallery output.
  */
 function filter_post_gallery( string $output, $attr, int $instance ): string { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Preserve the filter callback signature.
-	if ( is_array( $attr ) && ! empty( $attr['include'] ) ) {
-		$attachment_ids = array_filter( wp_parse_id_list( $attr['include'] ), __NAMESPACE__ . '\is_media_site_attachment' );
+	if ( ! empty( $output ) || get_current_blog_id() === get_site_id() || empty( $attr['include'] ) ) {
+		return $output;
+	}
 
-		if ( ! $attachment_ids ) {
-			return $output;
+	$attachment_ids = array_filter( wp_parse_id_list( $attr['include'] ), __NAMESPACE__ . '\is_media_site_attachment' );
+	if ( ! $attachment_ids ) {
+		return $output;
+	}
+
+	$gallery = with_media_site(
+		static function () use ( $attr ) {
+			return gallery_shortcode( $attr );
 		}
-	}
+	);
 
-	remove_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0 );
-
-	try {
-		return with_media_site(
-			static function () use ( $attr ) {
-				return gallery_shortcode( $attr );
-			}
-		);
-	} finally {
-		add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
-	}
+	// Core treats an empty string as a request to render the gallery itself.
+	return '' === $gallery ? ' ' : $gallery;
 }
 add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
 
@@ -606,11 +630,19 @@ function filter_get_custom_logo( $html, $blog_id ) {
 		$custom_logo_id = (int) get_theme_mod( 'custom_logo' );
 
 		// This checks the site whose logo it is, so it also works when a media site request renders another site's logo.
-		if ( get_site_id() === get_current_blog_id() || ! is_media_site_attachment( $custom_logo_id ) || ! attachment_is_image( $custom_logo_id ) ) {
+		if ( get_site_id() === get_current_blog_id() || ! is_media_site_attachment( $custom_logo_id ) ) {
 			return $html;
 		}
 
-		return get_custom_logo_html( $custom_logo_id, $blog_id );
+		$logo = attachment_is_image( $custom_logo_id ) ? get_custom_logo_html( $custom_logo_id, $blog_id ) : '';
+		if ( '' === $logo && is_customize_preview() ) {
+			return sprintf(
+				'<a href="%1$s" class="custom-logo-link" style="display:none;"><img class="custom-logo" alt="" /></a>',
+				esc_url( home_url( '/' ) )
+			);
+		}
+
+		return $logo;
 	};
 
 	if ( ! empty( $blog_id ) && get_current_blog_id() !== (int) $blog_id ) {

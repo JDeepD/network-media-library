@@ -26,7 +26,7 @@ class Post_Thumbnail_Saver {
 	/**
 	 * Stores the featured image ID for a post ID.
 	 *
-	 * @var int[] Array of featured image IDs keyed by their post ID.
+	 * @var array<int, int[]> Featured image IDs keyed by site and post ID.
 	 */
 	protected $thumbnail_ids = [];
 
@@ -46,8 +46,18 @@ class Post_Thumbnail_Saver {
 	 * @return array An array of slashed post data.
 	 */
 	public function filter_wp_insert_post_data( array $data, array $postarr ): array {
-		if ( ! empty( $postarr['_thumbnail_id'] ) ) {
-			$this->thumbnail_ids[ $postarr['ID'] ] = intval( $postarr['_thumbnail_id'] );
+		if ( is_media_site() || get_current_blog_id() === get_site_id() ) {
+			return $data;
+		}
+
+		$site_id = get_current_blog_id();
+		$post_id = (int) ( $postarr['ID'] ?? 0 );
+
+		unset( $this->thumbnail_ids[ $site_id ][ $post_id ] );
+		$thumbnail_id = (int) ( $postarr['_thumbnail_id'] ?? 0 );
+		if ( is_media_site_attachment( $thumbnail_id ) && post_type_supports( $data['post_type'], 'thumbnail' )
+			&& current_theme_supports( 'post-thumbnails', $data['post_type'] ) ) {
+			$this->thumbnail_ids[ $site_id ][ $post_id ] = $thumbnail_id;
 		}
 
 		return $data;
@@ -60,9 +70,18 @@ class Post_Thumbnail_Saver {
 	 * @param WP_Post $post    Post object.
 	 * @param bool    $update  Whether this is an existing post being updated or not.
 	 */
-	public function action_save_post( $post_id, WP_Post $post, bool $update ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Preserve the action callback signature.
-		if ( ! empty( $this->thumbnail_ids[ $post->ID ] ) && ( -1 !== $this->thumbnail_ids[ $post->ID ] ) ) {
-			update_post_meta( $post->ID, '_thumbnail_id', $this->thumbnail_ids[ $post->ID ] );
+	public function action_save_post( $post_id, WP_Post $post, bool $update ) {
+		$site_id      = get_current_blog_id();
+		$captured_id  = $update ? $post->ID : 0;
+		$thumbnail_id = $this->thumbnail_ids[ $site_id ][ $captured_id ] ?? 0;
+		unset( $this->thumbnail_ids[ $site_id ][ $captured_id ] );
+
+		if ( $thumbnail_id && with_media_site(
+			static function () use ( $thumbnail_id ) {
+				return 'attachment' === get_post_type( $thumbnail_id ) && wp_attachment_is_image( $thumbnail_id );
+			}
+		) ) {
+			update_post_meta( $post_id, '_thumbnail_id', $thumbnail_id );
 		}
 	}
 }

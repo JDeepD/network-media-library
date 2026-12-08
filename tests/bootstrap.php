@@ -49,6 +49,22 @@ tests_add_filter(
 	}
 );
 
+// Simulate an extension adding an action after the mu-plugin has loaded.
+tests_add_filter(
+	'plugins_loaded',
+	static function () {
+		add_filter(
+			'network-media-library/ajax_actions',
+			static function ( $actions ) {
+				$actions[] = 'nml-test-extension';
+
+				return $actions;
+			}
+		);
+	},
+	0
+);
+
 require_once $tests_dir . '/includes/bootstrap.php';
 
 if ( function_exists( 'acf_get_instance' ) ) {

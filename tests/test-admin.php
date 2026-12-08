@@ -43,6 +43,108 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
+	 * The AJAX list is customizable after the mu-plugin has loaded.
+	 */
+	public function test_late_ajax_filter_and_header_crop_registration() {
+		$callback = 'Network_Media_Library\\switch_to_media_site';
+
+		$this->assertSame( 0, has_action( 'wp_ajax_nml-test-extension', $callback ) );
+		$this->assertSame( 0, has_action( 'wp_ajax_custom-header-crop', $callback ) );
+		$this->assertFalse( has_action( 'wp_ajax_assign_wp_user_avatars_media', $callback ) );
+	}
+
+	/**
+	 * Header cropping requires the originating site's theme permission.
+	 */
+	public function test_header_crop_uses_content_site_theme_permission() {
+		$editor = self::factory()->user->create( [ 'role' => 'administrator' ] );
+		$reader = self::factory()->user->create( [ 'role' => 'subscriber' ] );
+		add_user_to_blog( $this->media_site_id, $reader, 'administrator' );
+		$check = function () use ( $editor, $reader ) {
+			$this->assertSame( $this->media_site_id, get_current_blog_id() );
+			$this->assertTrue( user_can( $editor, 'edit_theme_options' ) );
+			$this->assertFalse( user_can( $reader, 'edit_theme_options' ) );
+		};
+
+		add_action( 'wp_ajax_custom-header-crop', $check );
+		try {
+			do_action( 'wp_ajax_custom-header-crop' );
+		} finally {
+			if ( get_current_blog_id() === $this->media_site_id ) {
+				restore_current_blog();
+			}
+			remove_action( 'wp_ajax_custom-header-crop', $check );
+		}
+	}
+
+	/**
+	 * The media modal does not query by a parent ID from the content site.
+	 */
+	public function test_query_attachments_ajax_ignores_local_parent() {
+		$user_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		wp_set_current_user( $user_id );
+		$_REQUEST['query'] = [ 'post_parent' => 999 ];
+		$query             = $this->get_ajax_attachment_query();
+
+		$this->assertArrayNotHasKey( 'post_parent', $query );
+	}
+
+	/**
+	 * Core's AJAX library exposes private media only to roles that can query it.
+	 *
+	 * @dataProvider data_ajax_attachment_query_roles
+	 * @param string $role   User role on the content site.
+	 * @param bool   $can_read_private Whether the site's role can query private media.
+	 */
+	public function test_ajax_attachment_query_uses_role_to_include_private_media( string $role, bool $can_read_private ) {
+		$user_id = self::factory()->user->create( [ 'role' => $role ] );
+		$this->assertFalse( is_user_member_of_blog( $user_id, $this->media_site_id ) );
+		wp_set_current_user( $user_id );
+
+		$query = $this->get_ajax_attachment_query();
+
+		$this->assertSame( $can_read_private ? 'inherit,private' : 'inherit', $query['post_status'] );
+	}
+
+	/**
+	 * Supplies uploader roles for the AJAX library.
+	 *
+	 * @return array Content site roles and whether they can query private media.
+	 */
+	public static function data_ajax_attachment_query_roles(): array {
+		return [
+			'author' => [ 'author', false ],
+			'editor' => [ 'editor', true ],
+		];
+	}
+
+	/**
+	 * An HTML upload uses the shared library and drops the cross-site parent.
+	 */
+	public function test_browser_uploader_handles_file_on_media_site() {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'author' ] ) );
+		$_REQUEST['_wpnonce']   = wp_create_nonce( 'media-form' );
+		$_REQUEST['post_id']    = 99;
+		$_POST['html-upload']   = 'Upload';
+		$_FILES['async-upload'] = [ 'name' => 'browser-upload.jpg' ];
+		$verify                 = function () {
+			$this->assertSame( $this->media_site_id, get_current_blog_id() );
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Inspect the simulated upload request.
+			$this->assertArrayNotHasKey( 'post_id', $_REQUEST );
+			throw new \RuntimeException( 'Upload reached the media site' );
+		};
+		add_filter( 'wp_handle_upload_prefilter', $verify );
+
+		try {
+			$this->expectExceptionMessage( 'Upload reached the media site' );
+			do_action( 'load-media-new.php' );
+		} finally {
+			unset( $_POST['html-upload'], $_REQUEST['_wpnonce'], $_REQUEST['post_id'], $_FILES['async-upload'] );
+			remove_filter( 'wp_handle_upload_prefilter', $verify );
+		}
+	}
+
+	/**
 	 * Mixed local-post and media-site AJAX actions are not switched.
 	 */
 	public function test_mixed_context_ajax_actions_are_not_switched() {
@@ -535,6 +637,37 @@ class Test_Admin extends Multisite_Test_Case {
 
 		add_filter( 'network-media-library/is_media_site_attachment', '__return_false' );
 		$this->assertSame( 'core', $filter( $post_id, $attachment_id ) );
+	}
+
+	/**
+	 * Runs the core AJAX handler far enough to inspect its media query.
+	 *
+	 * @return array The final query arguments.
+	 */
+	private function get_ajax_attachment_query(): array {
+		require_once ABSPATH . 'wp-admin/includes/ajax-actions.php';
+		$query = [];
+		$stop  = static function ( $args ) use ( &$query ) {
+			$query = $args;
+			throw new \RuntimeException( 'Attachment query captured' );
+		};
+
+		add_filter( 'ajax_query_attachments_args', $stop, PHP_INT_MAX );
+		add_action( 'wp_ajax_query-attachments', 'wp_ajax_query_attachments', 1 );
+		try {
+			do_action( 'wp_ajax_query-attachments' );
+		} catch ( \RuntimeException $exception ) {
+			$this->assertSame( 'Attachment query captured', $exception->getMessage() );
+		} finally {
+			if ( get_current_blog_id() === $this->media_site_id ) {
+				restore_current_blog();
+			}
+			remove_action( 'wp_ajax_query-attachments', 'wp_ajax_query_attachments', 1 );
+			remove_filter( 'ajax_query_attachments_args', $stop, PHP_INT_MAX );
+			unset( $_REQUEST['query'] );
+		}
+
+		return $query;
 	}
 
 	/**

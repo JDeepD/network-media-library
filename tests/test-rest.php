@@ -428,6 +428,9 @@ class Test_REST extends Multisite_Test_Case {
 			$this->assertSame( $attachment_id, $media['id'] );
 			$this->assertSame( $author_id, $media['_embedded']['author'][0]['id'] ?? null );
 			$this->assertSame( rest_url( '/wp/v2/users/' . $author_id ), $media['_links']['author'][0]['href'] );
+			$this->assertSame( rest_url( '/wp/v2/media/' . $attachment_id ), $media['_links']['self'][0]['href'] );
+			$this->assertSame( rest_url( '/wp/v2/media' ), $media['_links']['collection'][0]['href'] );
+			$this->assertSame( rest_url( '/wp/v2/types/attachment' ), $media['_links']['about'][0]['href'] );
 			$this->assertSame( $replies_url, $media['_links']['replies'][0]['href'] );
 			$this->assertFalse( $media['_links']['replies'][0]['embeddable'] );
 			$this->assertArrayNotHasKey( 'replies', $media['_embedded'] );
@@ -586,6 +589,133 @@ class Test_REST extends Multisite_Test_Case {
 		$request->set_query_params( [ '_fields' => 'featured_media' ] );
 
 		return $request;
+	}
+
+	/**
+	 * A successful media upload points its Location header at the content site's REST API.
+	 */
+	public function test_media_creation_location_uses_requesting_site() {
+		$this->log_in_as_editor();
+		$file    = DIR_TESTDATA . '/images/canola.jpg';
+		$request = new WP_REST_Request( 'POST', '/wp/v2/media' );
+		$request->set_header( 'Content-Disposition', 'attachment; filename=canola.jpg' );
+		$request->set_header( 'Content-Type', 'image/jpeg' );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Read a local fixture.
+		$request->set_body( file_get_contents( $file ) );
+		$request->set_query_params( [ '_fields' => 'id' ] );
+
+		$response = rest_do_request( $request );
+
+		$this->assertSame( 201, $response->get_status() );
+		$this->assertSame( rest_url( '/wp/v2/media/' . $response->get_data()['id'] ), $response->get_headers()['Location'] );
+	}
+
+	/**
+	 * A local ID stays local for the media item route even when it exists on both sites.
+	 */
+	public function test_rest_media_item_uses_local_attachment_for_filtered_id() {
+		list( $id ) = $this->create_media_image();
+		$this->create_local_image( $id );
+		$url = wp_get_attachment_url( $id );
+
+		$response = rest_do_request( '/wp/v2/media/' . $id );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( $url, $response->get_data()['source_url'] );
+
+		$this->log_in_as_editor();
+		$parent_id = self::factory()->post->create( [ 'post_author' => get_current_user_id() ] );
+		$request   = new WP_REST_Request( 'POST', '/wp/v2/media/' . $id );
+		$request->set_body_params( [ 'post' => $parent_id ] );
+
+		$this->assertSame( 200, rest_do_request( $request )->get_status() );
+		$this->assertSame( $parent_id, (int) get_post( $id )->post_parent );
+	}
+
+	/**
+	 * WordPress saves a valid local featured image even if the media site lacks the ID.
+	 */
+	public function test_rest_saves_local_featured_media_for_filtered_id() {
+		$this->log_in_as_editor();
+		$id      = $this->create_local_image( 1000 );
+		$post_id = self::factory()->post->create( [ 'post_author' => get_current_user_id() ] );
+
+		$response = rest_do_request( $this->make_update_request( $post_id, $id ) );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( $id, (int) get_post_thumbnail_id( $post_id ) );
+	}
+
+	/**
+	 * A post response retains the embeddable link for a local featured image.
+	 */
+	public function test_rest_keeps_local_featured_media_link_for_filtered_id() {
+		$id      = $this->create_local_image( 1000 );
+		$post_id = self::factory()->post->create();
+		set_post_thumbnail( $post_id, $id );
+
+		$response = rest_do_request( '/wp/v2/posts/' . $post_id );
+		$links    = $response->get_links();
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( rest_url( '/wp/v2/media/' . $id ), $links['https://api.w.org/featuredmedia'][0]['href'] ?? null );
+	}
+
+	/**
+	 * A collection request cannot select or exclude shared attachments by a local parent ID.
+	 */
+	public function test_rest_media_collection_ignores_content_site_parent_filters() {
+		list( $first ) = $this->create_media_image();
+		$parent_id     = self::factory()->post->create( [ 'import_id' => 1001 ] );
+		$second        = with_media_site(
+			static function () use ( $parent_id ) {
+				self::factory()->post->create( [ 'import_id' => $parent_id ] );
+
+				return self::factory()->attachment->create( [ 'post_parent' => $parent_id ] );
+			}
+		);
+
+		foreach ( [ 'parent', 'parent_exclude' ] as $param ) {
+			$request = new WP_REST_Request( 'GET', '/wp/v2/media' );
+			$request->set_query_params( [
+				$param    => $parent_id,
+				'include' => [ $first, $second ],
+				'_fields' => 'id',
+			] );
+			$response = rest_do_request( $request );
+
+			$this->assertSame( 200, $response->get_status() );
+			$this->assertSameSets( [ $first, $second ], array_column( $response->get_data(), 'id' ) );
+		}
+	}
+
+	/**
+	 * Creates a local image and routes its ID to the content site.
+	 *
+	 * @param int $id ID reserved for the attachment.
+	 * @return int Attachment ID.
+	 */
+	private function create_local_image( int $id ): int {
+		$this->assertSame(
+			$id,
+			self::factory()->attachment->create(
+				[
+					'import_id'      => $id,
+					'post_mime_type' => 'image/jpeg',
+					'file'           => 'local.jpg',
+				]
+			)
+		);
+		add_filter(
+			'network-media-library/is_media_site_attachment',
+			static function ( $shared, $attachment_id ) use ( $id ) {
+				return $id !== $attachment_id && $shared;
+			},
+			10,
+			2
+		);
+
+		return $id;
 	}
 
 	/**

@@ -7,8 +7,17 @@ Reference material for the plugin. For installation and setup, see the [readme](
 * `network-media-library/site_id` sets the media site ID. Default `2`.
 * `network-media-library/is_media_site_attachment` decides whether an attachment ID belongs to the media site. Outside the media site, every attachment ID is treated as a media-site attachment by default. If a site still uses attachments uploaded to it before the plugin was installed, return `false` for those IDs so they're rendered from that site. This runs for every image, so keep it cheap.
 * `network-media-library/allow_delete` overrides the deletion policy for requests from another site. See [Deleting attachments](#deleting-attachments).
-* `network-media-library/ajax_actions` changes the list of authenticated AJAX actions that switch to the media site (without the `wp_ajax_` prefix). Register it before the plugin loads, for example in an earlier mu-plugin loader.
+* `network-media-library/ajax_actions` changes the list of authenticated AJAX actions that switch to the media site (without the `wp_ajax_` prefix). Register it before the default priority of `plugins_loaded`. Regular plugins can register it from their main plugin file.
 * `network-media-library/rest_routes` changes the list of REST route prefixes that switch to the media site.
+
+WP User Avatars can opt in to shared media through the AJAX switch list.
+
+```php
+add_filter( 'network-media-library/ajax_actions', static function ( $actions ) {
+	$actions[] = 'assign_wp_user_avatars_media';
+	return $actions;
+} );
+```
 
 ## Template functions
 
@@ -35,7 +44,9 @@ These work without changes: `wp_get_attachment_image_src()`, `wp_get_attachment_
 * Shared content images get their width and height before core calculates loading attributes. The plugin then generates `srcset` and `sizes` on the media site. This also covers excerpts, widgets, REST `content.rendered`, block templates, and template parts that call `wp_filter_content_tags()`.
 * Sites with legacy local uploads must configure `network-media-library/is_media_site_attachment` to return `false` for those IDs. This keeps a local `wp-image-N` class pointing to the local image when the media site has an attachment with the same ID.
 * The content width and height decision filter runs on the content site. For a shared image, the srcset decision filter can run on both sites. The media-site decision governs the generated srcset, and the media-site metadata lookup uses WordPress's object cache.
-* A gallery renders from the media site unless every attachment it lists is marked as local. Each gallery uses a single site.
+* A gallery shortcode with explicit attachment IDs renders from the media site unless every listed ID is marked as local. Without explicit IDs it uses the local post's attachments.
+* A shared gallery shortcode can leave gaps in WordPress's generated gallery instance numbers because it calls the core shortcode renderer a second time.
+* The Gallery block's dynamic **Use attached images** mode relies on the local post's attachment parents, so it cannot display shared files as attachments of a content-site post.
 
 ## Rendering performance
 
@@ -73,13 +84,16 @@ Explicitly supported plugins:
 
 * [Advanced Custom Fields](https://wordpress.org/plugins/advanced-custom-fields/)
 * [Regenerate Thumbnails](https://wordpress.org/plugins/regenerate-thumbnails/)
-* [WP User Avatars](https://wordpress.org/plugins/wp-user-avatars/)
 
 ACF Image, File and Gallery fields resolve shared media. For readable attachments, REST standard uses the configured return format. In REST light, Image and File use their configured formats and Gallery returns IDs. Use the site ownership filter for older attachments stored locally. A gallery with both local and shared attachments keeps the saved IDs when edited and displays an empty control. Gallery sidebar updates and sorting operate on attachments from one site per request.
 
 Register Attachment field groups in PHP or Local JSON, or save them on the media site. The media modal loads fields from the media site, so groups saved only in a content site's database are unavailable there.
 
 Reported as compatible upstream: [BuddyPress](https://wordpress.org/plugins/buddypress/), [Extended CPTs](https://github.com/johnbillion/extended-cpts), [Gutenberg](https://wordpress.org/plugins/gutenberg/), [Stream](https://wordpress.org/plugins/stream/), [User Profile Picture](https://wordpress.org/plugins/metronet-profile-picture/).
+
+REST media requests that explicitly query non-default statuses or reassign an attachment's author still require the corresponding permissions on the media site.
+
+When a plugin nests new post inserts on the same content site before `save_post`, it should set the shared featured image after insertion.
 
 ## Development
 
