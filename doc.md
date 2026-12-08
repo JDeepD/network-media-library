@@ -149,6 +149,18 @@ composer lint
 
 The installer defaults to `.wp-tests/` in the checkout. Set `WP_TESTS_DIR` for both the installer and `composer test` to use another directory. The last argument accepts a specific WordPress release in place of `latest`.
 
+### End-to-end tests
+
+With Node.js 26, install the locked dependencies and Chromium, then run the suite.
+
+```sh
+npm ci
+npx playwright install chromium
+npm run test:e2e
+```
+
+Playwright starts a disposable path-based multisite on port 9420 with WordPress 7.0.9, the plugin from the current checkout, Secure Custom Fields, and Classic Editor. Use `npm run test:e2e -- --headed` to watch Chromium or `npx playwright show-report` to inspect the results and failure traces.
+
 ## History
 
 Network Media Library Extended is a fork of [Network Media Library](https://github.com/humanmade/network-media-library) by [Human Made](https://humanmade.com/), maintained by Jaydeep Das.

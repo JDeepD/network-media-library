@@ -1,0 +1,17 @@
+{
+  "name": "network-media-library-extended",
+  "private": true,
+  "scripts": {
+    "test:e2e": "playwright test",
+    "test:e2e:serve": "wp-playground-cli server --wp=7.0.9 --blueprint=tests/e2e/blueprint.json --mount-before-install=.:/wordpress/wp-content/plugins/network-media-library-extended --site-url=http://127.0.0.1 --port=9420 --workers=1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@wordpress/e2e-test-utils-playwright": "3.4.0",
+    "@wp-playground/cli": "3.1.68"
+  },
+  "overrides": {
+    "ws": "8.23.1",
+    "qs": "6.16.2"
+  }
+}
