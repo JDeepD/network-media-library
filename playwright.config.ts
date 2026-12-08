@@ -6,13 +6,15 @@ export default defineConfig( {
 	testDir: './tests/e2e',
 	forbidOnly: !! process.env.CI,
 	workers: 1,
-	timeout: 75_000,
-	expect: { timeout: 10_000 },
-	reporter: [ [ 'list' ], [ 'html', { open: 'never' } ] ],
+	timeout: process.env.CI ? 120_000 : 75_000,
+	expect: { timeout: process.env.CI ? 20_000 : 10_000 },
+	reporter: process.env.CI
+		? [ [ 'list' ], [ 'github' ], [ 'html', { open: 'never' } ] ]
+		: [ [ 'list' ], [ 'html', { open: 'never' } ] ],
 	use: {
 		...devices[ 'Desktop Chrome' ],
 		baseURL,
-		actionTimeout: 15_000,
+		actionTimeout: process.env.CI ? 25_000 : 15_000,
 		trace: 'retain-on-failure',
 		screenshot: 'only-on-failure',
 	},

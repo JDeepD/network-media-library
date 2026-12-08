@@ -1,6 +1,6 @@
 import {
 	assertSharedUpload, edit, editorBlock, expect, imageFile, json, MEDIA, mediaFrame, mediaTile,
-	newBlockPost, NEWS, pickMedia, post, postId, rest, SHARED_UPLOADS, test, uploadFromChooser,
+	newBlockPost, NEWS, pickMedia, post, postId, readyEditor, rest, SHARED_UPLOADS, test, uploadFromChooser,
 } from './support';
 
 test( 'a non-member Editor uses the Image block upload button', async ( { page, editor, control, signIn } ) => {
@@ -10,7 +10,13 @@ test( 'a non-member Editor uses the Image block upload button', async ( { page, 
 
 	const slug = 'news-image-block-upload';
 	const block = editorBlock( editor, 'image' );
+	const upload = page.waitForResponse( ( response ) =>
+		response.request().method() === 'POST' &&
+		response.url().includes( '/news/wp-json/wp/v2/media' ),
+		{ timeout: 30_000 }
+	);
 	await block.locator( 'input[type="file"]' ).setInputFiles( imageFile( slug ) );
+	expect( ( await upload ).status() ).toBe( 201 );
 	await expect( block.locator( 'img' ) ).toHaveAttribute( 'src', SHARED_UPLOADS );
 
 	await editor.publishPost();
@@ -40,6 +46,7 @@ test( 'a non-member Editor uploads from the media modal and inserts the image', 
 	const saved = await post( control, 'posts', id );
 	expect( saved.content.raw ).toContain( `"id":${ uploaded.id }` );
 	await edit( page, id );
+	await readyEditor( page );
 	await expect( editorBlock( editor, 'image' ).locator( 'img' ) ).toHaveAttribute( 'src', SHARED_UPLOADS );
 } );
 

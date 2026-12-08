@@ -95,8 +95,14 @@ export function imageFile( slug: string ) {
 
 export async function uploadFromChooser( page: Page, button: Locator, slug: string ) {
 	const chooser = page.waitForEvent( 'filechooser' );
+	const upload = page.waitForResponse( ( response ) =>
+		response.request().method() === 'POST' &&
+		response.url().includes( '/wp-admin/async-upload.php' ),
+		{ timeout: 30_000 }
+	);
 	await button.click();
 	await ( await chooser ).setFiles( imageFile( slug ) );
+	expect( ( await upload ).ok() ).toBeTruthy();
 }
 
 export async function assertSharedUpload( control: Page, slug: string, expectedId?: number ) {

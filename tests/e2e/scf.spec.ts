@@ -1,7 +1,17 @@
+import type { Locator, Page } from '@playwright/test';
 import {
 	edit, expect, json, MEDIA, mediaFrame, mediaTile, NEWS,
 	pickMedia, post, postTypes, readyEditor, rest, SHARED_UPLOADS, test,
 } from './support';
+
+async function openMetaBoxes( page: Page, field: Locator ) {
+	const toggle = page.getByRole( 'button', { name: 'Meta Boxes', exact: true } );
+	await expect( toggle ).toBeVisible();
+	if ( await toggle.getAttribute( 'aria-expanded' ) !== 'true' ) {
+		await toggle.press( 'Enter' );
+	}
+	await expect( field ).toBeVisible();
+}
 
 for ( const { name, route } of postTypes ) {
 	test( `SCF Image, File and Gallery selections persist on a ${ name }`, async ( { page, control, fixtures, signIn } ) => {
@@ -15,25 +25,39 @@ for ( const { name, route } of postTypes ) {
 		const image = page.locator( '.acf-field[data-name="nml_image"]' );
 		const file = page.locator( '.acf-field[data-name="nml_file"]' );
 		const gallery = page.locator( '.acf-field[data-name="nml_gallery"]' );
-		const metaboxes = page.getByRole( 'button', { name: 'Meta Boxes', exact: true } );
-		if ( ! await image.isVisible() ) {
-			await metaboxes.press( 'Enter' );
-		}
+		await openMetaBoxes( page, image );
 
 		await image.getByRole( 'link', { name: 'Add Image' } ).click();
 		await pickMedia( page, fixtures.portrait, 'Select' );
+		await expect( mediaFrame( page ) ).toBeHidden();
+		await expect( image.locator( 'input[type="hidden"]' ) ).toHaveValue( String( fixtures.portrait.id ) );
+
 		await file.getByRole( 'link', { name: 'Add File' } ).click();
 		await pickMedia( page, fixtures.file, 'Select' );
+		await expect( mediaFrame( page ) ).toBeHidden();
+		await expect( file.locator( 'input[type="hidden"]' ) ).toHaveValue( String( fixtures.file.id ) );
+
 		await gallery.getByRole( 'link', { name: 'Add to gallery' } ).click();
 		await pickMedia( page, [ fixtures.landscape, fixtures.portrait ], 'Select' );
-		await page.getByRole( 'region', { name: 'Editor top bar' } ).getByRole( 'button', { name: 'Save', exact: true } ).click();
+		await expect( mediaFrame( page ) ).toBeHidden();
+		await expect( gallery.locator( '.acf-gallery-attachment' ) ).toHaveCount( 2 );
+
+		const save = page.getByRole( 'region', { name: 'Editor top bar' } ).getByRole( 'button', { name: 'Save', exact: true } );
+		await expect( save ).toBeEnabled();
+		await expect( save ).not.toHaveAttribute( 'aria-disabled', 'true' );
+		const metaBoxSaved = page.waitForResponse( ( response ) =>
+			response.request().method() === 'POST' &&
+			response.url().includes( 'meta-box-loader=1' ) &&
+			response.url().includes( `post=${ draft.id }` ),
+			{ timeout: 30_000 }
+		);
+		await save.click();
+		expect( ( await metaBoxSaved ).status() ).toBeLessThan( 400 );
 		await expect.poll( async () => ( await post( control, route, draft.id ) ).acf.nml_image?.id ).toBe( fixtures.portrait.id );
 
 		await edit( page, draft.id );
 		await readyEditor( page );
-		if ( ! await image.isVisible() ) {
-			await metaboxes.press( 'Enter' );
-		}
+		await openMetaBoxes( page, image );
 		await expect( image.locator( 'input[type="hidden"]' ) ).toHaveValue( String( fixtures.portrait.id ) );
 		await expect( image.locator( 'img' ) ).toHaveAttribute( 'src', SHARED_UPLOADS );
 		await expect( file.locator( 'input[type="hidden"]' ) ).toHaveValue( String( fixtures.file.id ) );

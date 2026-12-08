@@ -59,6 +59,7 @@ for ( const { name, type, route } of postTypes ) {
 		expect( saved.content.raw ).toContain( `<!-- wp:image {"id":${ landscape.id }` );
 
 		await edit( page, id );
+		await readyEditor( page );
 		await expect( imageBlock.locator( 'img' ) ).toHaveAttribute( 'alt', portrait.alt );
 		await expect( gallery.locator( 'img' ) ).toHaveCount( 2 );
 		await expect( gallery.locator( 'img' ).first() ).toHaveAttribute( 'src', SHARED_UPLOADS );
