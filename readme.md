@@ -62,6 +62,12 @@ The following plugins and libraries have been tested and confirmed as compatible
 
 I plan to fully test (and add support if necessary) many other plugins and libraries, including CMB2, Fieldmanager, and many gallery and media management plugins. Stay tuned for updates!
 
+## Image sizes
+
+On non-media sites, the core image-size options (`thumbnail_*`, `medium_*`, `medium_large_*`, and `large_*` width, height, and crop) are read-only and always resolve to the central media library site's values, including when a media-site request calls `switch_to_blog()` to a content site. On **Settings → Media**, those inputs are disabled and excluded from saved options.
+
+Direct writes such as `update_option()` or `wp option update` on a content site write to that site's own options table and appear to succeed, but subsequent reads (`get_option()`, `wp_get_registered_image_subsizes()`) keep returning the media site's value. Change core image sizes on the central media library site instead. Theme- and plugin-registered sizes added with `add_image_size()` are configured per request and are not affected.
+
 ## Development
 
 Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables.
