@@ -43,10 +43,6 @@
 			}
 		},
 		{
-			"step": "runPHP",
-			"code": "<?php\nrequire '/wordpress/wp-load.php';\nrequire_once ABSPATH . 'wp-admin/includes/file.php';\nrequire_once ABSPATH . 'wp-admin/includes/media.php';\nrequire_once ABSPATH . 'wp-admin/includes/image.php';\n\nwp_set_current_user( 1 );\n\nswitch_to_blog( 2 );\n$ids = array();\nforeach ( array( 'canola.jpg' => 'Canola field', 'sugarloaf-mountain.jpg' => 'Sugarloaf Mountain' ) as $file => $title ) {\n\t$ids[] = media_handle_sideload( array( 'name' => $file, 'tmp_name' => '/tmp/' . $file ), 0, $title );\n}\nrestore_current_blog();\n\nswitch_to_blog( 3 );\n$post_id = wp_insert_post( array(\n\t'post_title'   => 'Hello from the shared media library',\n\t'post_content' => '<!-- wp:paragraph --><p>This post lives on the News site. Its featured image is stored on the Media Library site.</p><!-- /wp:paragraph -->',\n\t'post_status'  => 'publish',\n\t'post_author'  => 1,\n) );\n// The featured image ID refers to the media site's attachment.\nupdate_post_meta( $post_id, '_thumbnail_id', $ids[0] );\nrestore_current_blog();\n"
-		},
-		{
 			"step": "installPlugin",
 			"pluginData": {
 				"resource": "git:directory",
@@ -60,8 +56,13 @@
 			}
 		},
 		{
-			"step": "runPHP",
-			"code": "<?php\nrequire '/wordpress/wp-load.php';\nrequire_once ABSPATH . 'wp-admin/includes/plugin.php';\n\n// WP-CLI's plugin commands can't load the admin context in the browser, so activate directly.\n$result = activate_plugin( 'network-media-library-extended/network-media-library.php', '', true );\nif ( is_wp_error( $result ) ) {\n\tthrow new Exception( $result->get_error_message() );\n}\n"
+			"step": "writeFile",
+			"path": "/tmp/nmle-demo-setup.php",
+			"data": "<?php\n// Runs through `wp eval-file`: WP-CLI resolves the network's URL, which a bare runPHP script can't in the browser.\nrequire_once ABSPATH . 'wp-admin/includes/file.php';\nrequire_once ABSPATH . 'wp-admin/includes/media.php';\nrequire_once ABSPATH . 'wp-admin/includes/image.php';\n\nwp_set_current_user( 1 );\n\nswitch_to_blog( 2 );\n$ids = array();\nforeach ( array( 'canola.jpg' => 'Canola field', 'sugarloaf-mountain.jpg' => 'Sugarloaf Mountain' ) as $file => $title ) {\n\t$id = media_handle_sideload( array( 'name' => $file, 'tmp_name' => '/tmp/' . $file ), 0, $title );\n\tif ( is_wp_error( $id ) ) {\n\t\tWP_CLI::error( $id );\n\t}\n\t$ids[] = $id;\n}\nrestore_current_blog();\n\nswitch_to_blog( 3 );\n$post_id = wp_insert_post( array(\n\t'post_title'   => 'Hello from the shared media library',\n\t'post_content' => '<!-- wp:paragraph --><p>This post lives on the News site. Its featured image is stored on the Media Library site.</p><!-- /wp:paragraph -->',\n\t'post_status'  => 'publish',\n\t'post_author'  => 1,\n) );\n// The featured image ID refers to the media site's attachment.\nupdate_post_meta( $post_id, '_thumbnail_id', $ids[0] );\nrestore_current_blog();\n\n// Network-activate the plugin last, after the demo content exists.\nrequire_once ABSPATH . 'wp-admin/includes/plugin.php';\n$result = activate_plugin( 'network-media-library-extended/network-media-library.php', '', true );\nif ( is_wp_error( $result ) ) {\n\tWP_CLI::error( $result );\n}\nWP_CLI::success( 'Demo content imported and plugin network-activated.' );\n"
+		},
+		{
+			"step": "wp-cli",
+			"command": "wp eval-file /tmp/nmle-demo-setup.php"
 		},
 		{
 			"step": "login"
