@@ -665,7 +665,7 @@ function filter_content_media_images( $content ) {
  * Hooks `filter_content_media_images()` right before core's `wp_filter_content_tags()` when a content hook runs.
  *
  * Core hooked `wp_filter_content_tags()` to `the_content` at priority 10 in WordPress 5.5, after the other callbacks
- * at 10, and at 12 from WordPress 6.0, and sites can move or remove it. This runs first on each content hook and puts
+ * at 10, and hooks it at 12 in later versions, and sites can move or remove it. This runs first on each content hook and puts
  * the plugin's callback right before core's, at the same priority, so it sees the content that core sees and core
  * adds loading attributes after it. When core's filter isn't hooked, the plugin's callback is removed, as
  * `wp_trim_excerpt()` does with core's while it builds an excerpt.
