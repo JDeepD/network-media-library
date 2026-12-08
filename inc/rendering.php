@@ -9,7 +9,7 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
-use WP_Hook;
+use WP_HTML_Tag_Processor;
 use WP_Post;
 use WP_Query;
 
@@ -51,11 +51,6 @@ function should_switch_for_attachment( $attachment_id ): bool {
 function filter_image_downsize( $downsize, $id, $size ) {
 	if ( ! should_switch_for_attachment( $id ) ) {
 		return $downsize;
-	}
-
-	if ( is_post_thumbnail_fetch( 'image_downsize' ) ) {
-		// The plugin renders this featured image on the media site, so core's local fetch only needs to finish quickly.
-		return [ '', 0, 0, false ];
 	}
 
 	$image = with_media_site(
@@ -123,11 +118,6 @@ function filter_wp_get_attachment_image_src( $image, $attachment_id, $size, $ico
 		return $image;
 	}
 
-	if ( is_post_thumbnail_fetch( 'wp_get_attachment_image_src' ) ) {
-		// Core's local fetch of the featured image renders nothing; the plugin renders it on the media site.
-		return false;
-	}
-
 	$downsized = downsized_image( 'take', $attachment_id, $size );
 
 	return with_media_site(
@@ -146,91 +136,37 @@ function filter_wp_get_attachment_image_src( $image, $attachment_id, $size, $ico
 add_filter( 'wp_get_attachment_image_src', __NAMESPACE__ . '\filter_wp_get_attachment_image_src', 999, 4 );
 
 /**
- * Returns whether the running filter was applied by core's featured image fetch in `get_the_post_thumbnail()`.
- *
- * `get_the_post_thumbnail()` calls `wp_get_attachment_image()`, which calls `wp_get_attachment_image_src()`, which
- * calls `image_downsize()`. This reads the PHP call stack to check that the given function applied the running filter
- * and was called along that chain. The call stack belongs to the call: a featured image started from a callback has
- * frames of its own, and one that ended with an exception leaves nothing behind. The list of running hooks can't tell
- * these apart, because WordPress leaves a hook on it when a callback throws.
- *
- * @param string $applier The function that applied the running filter: `image_downsize`,
- *                        `wp_get_attachment_image_src`, `wp_get_attachment_image` or `get_the_post_thumbnail`.
- * @return bool Whether the function was called by core's featured image fetch.
- */
-function is_post_thumbnail_fetch( string $applier ): bool {
-	$calls = [ 'image_downsize', 'wp_get_attachment_image_src', 'wp_get_attachment_image', 'get_the_post_thumbnail' ];
-	$calls = array_slice( $calls, (int) array_search( $applier, $calls, true ) );
-
-	// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace -- Identifies core's call, see above.
-	$frames = debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS, 12 );
-
-	foreach ( $frames as $index => $frame ) {
-		if ( 'apply_filters' !== $frame['function'] || isset( $frame['class'] ) ) {
-			continue;
-		}
-
-		// Each frame after the one that applied the filter is the function that called the frame before it.
-		foreach ( $calls as $offset => $call ) {
-			$caller = $frames[ $index + 1 + $offset ] ?? null;
-
-			if ( ! $caller || $call !== $caller['function'] || isset( $caller['class'] ) ) {
-				return false;
-			}
-		}
-
-		return true;
-	}
-
-	return false;
-}
-
-/**
  * Loads the featured images of the loops running on the current site before a featured image from the media site renders.
  *
  * @param int $post_id      The post ID.
  * @param int $thumbnail_id The post thumbnail ID.
  */
 function prime_running_loop_thumbnails( $post_id, $thumbnail_id ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the action callback signature.
-	if ( should_switch_for_attachment( $thumbnail_id ) ) {
-		prime_query_thumbnail_caches( get_running_loops() );
+	if ( ! should_switch_for_attachment( $thumbnail_id ) ) {
+		return;
+	}
+
+	$queries = array_filter(
+		get_running_loops(),
+		static function ( WP_Query $query ) {
+			return empty( $query->network_media_library_thumbnail_loop_primed );
+		}
+	);
+
+	prime_query_thumbnail_caches( $queries );
+
+	foreach ( $queries as $query ) {
+		$query->network_media_library_thumbnail_loop_primed = true;
 	}
 }
 add_action( 'begin_fetch_post_thumbnail_html', __NAMESPACE__ . '\prime_running_loop_thumbnails', PHP_INT_MAX, 2 );
 
 /**
- * Renders a featured image from the network media library site in place of core's local fetch.
+ * Renders a media site featured image after core resolves the post and fetches its image on the content site.
  *
- * Core reads the post and its `_thumbnail_id`, fires `begin_fetch_post_thumbnail_html`, and fetches the image with
- * `wp_get_attachment_image()` on the current site before it fires `end_fetch_post_thumbnail_html`. For an image on the
- * media site, `image_downsize` and `wp_get_attachment_image_src` let that fetch skip its lookups, and this filter
- * renders the image on the media site, between the two actions, so filters added for the fetch apply. Everything
- * else, including the post lookups and the callbacks on both actions, runs on the current site.
- *
- * This runs first, so the other callbacks on the filter run on the current site with the rendered image.
- *
- * @param string       $html          HTML img element or empty string on failure.
- * @param int          $attachment_id Image attachment ID.
- * @param string|int[] $size          Requested image size.
- * @param bool         $icon          Whether the image should be treated as an icon.
- * @param string|array $attr          Attributes for the image markup.
- * @return string HTML img element or empty string on failure.
- */
-function filter_wp_get_attachment_image( $html, $attachment_id, $size, $icon, $attr ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the filter callback signature.
-	if ( '' !== $html || ! should_switch_for_attachment( $attachment_id ) || ! is_post_thumbnail_fetch( 'wp_get_attachment_image' ) ) {
-		return $html;
-	}
-
-	return render_post_thumbnail( (int) $attachment_id, $size, $attr );
-}
-add_filter( 'wp_get_attachment_image', __NAMESPACE__ . '\filter_wp_get_attachment_image', PHP_INT_MIN, 5 );
-
-/**
- * Renders a featured image from the network media library site when WordPress has no `wp_get_attachment_image` filter.
- *
- * In WordPress 5.5 nothing inside `wp_get_attachment_image()` receives the image attributes once the fetch skips its
- * lookups, so the image renders here, after the fetch. Core's `wp-post-image` class is added as core would; filters
- * that other plugins add only for the duration of the fetch don't apply.
+ * Core's first fetch uses the content site's loading policy and advances its media counters. Preserve that policy
+ * without rerunning loading optimization for the replacement image. Each render carries its own marker so other
+ * images, including nested renders of the same attachment, keep their own loading behavior.
  *
  * @param string       $html              The post thumbnail HTML.
  * @param int          $post_id           The post ID.
@@ -240,96 +176,75 @@ add_filter( 'wp_get_attachment_image', __NAMESPACE__ . '\filter_wp_get_attachmen
  * @return string The post thumbnail HTML.
  */
 function filter_post_thumbnail_html( $html, $post_id, $post_thumbnail_id, $size, $attr ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the filter callback signature.
-	$rendered = is_wp_version_compatible( '5.6' ) && false !== has_filter( 'wp_get_attachment_image', __NAMESPACE__ . '\filter_wp_get_attachment_image' );
-
-	if ( '' !== $html || $rendered || ! should_switch_for_attachment( $post_thumbnail_id ) || ! is_post_thumbnail_fetch( 'get_the_post_thumbnail' ) ) {
+	if ( ! should_switch_for_attachment( $post_thumbnail_id ) ) {
 		return $html;
 	}
 
-	add_filter( 'wp_get_attachment_image_attributes', '_wp_post_thumbnail_class_filter' );
+	$size_class     = is_array( $size ) ? implode( 'x', $size ) : $size;
+	$attr           = wp_parse_args( $attr, [ 'class' => "attachment-$size_class size-$size_class" ] );
+	$attr['class'] .= ' wp-post-image';
 
-	try {
-		return render_post_thumbnail( (int) $post_thumbnail_id, $size, $attr );
-	} finally {
-		remove_filter( 'wp_get_attachment_image_attributes', '_wp_post_thumbnail_class_filter' );
-	}
+	return with_media_site(
+		static function () use ( $html, $post_thumbnail_id, $size, $attr ) {
+			return render_post_thumbnail( $html, (int) $post_thumbnail_id, $size, $attr );
+		}
+	);
 }
 add_filter( 'post_thumbnail_html', __NAMESPACE__ . '\filter_post_thumbnail_html', PHP_INT_MIN, 5 );
 
 /**
- * Renders a featured image on the network media library site, with the hooks around the image on the current site.
+ * Renders the media site's attachment with the loading attributes from the first fetch.
  *
- * Callbacks inside `wp_get_attachment_image()` run on the media site. One that needs data from the site the image is
- * shown on, such as another post's featured image, has to switch back to it. Two steps run on the current site
- * instead, once: from WordPress 6.4, core computes the loading optimization attributes there when it asks for them,
- * and the `wp_get_attachment_image` filter is skipped for this image on the media site, because the caller applies it
- * to the result on the current site. Other images rendered meanwhile still run that filter. A callback that is
- * removed from that filter during the render stays hooked.
+ * WordPress 6.4 introduced a loading short-circuit whose arguments include the image attributes. Older releases
+ * use the normal attachment-image loading defaults for the second fetch.
  *
+ * @param string       $html          Core's initial thumbnail HTML.
  * @param int          $attachment_id Image attachment ID.
  * @param string|int[] $size          Image size.
- * @param string|array $attr          Attributes for the image markup.
- * @return string HTML img element or empty string on failure.
+ * @param array        $attr          Image attributes.
+ * @return string Thumbnail HTML.
  */
-function render_post_thumbnail( int $attachment_id, $size, $attr ): string {
-	global $wp_filter;
+function render_post_thumbnail( string $html, int $attachment_id, $size, array $attr ): string {
+	if ( ! is_wp_version_compatible( '6.4' ) ) {
+		return wp_get_attachment_image( $attachment_id, $size, false, $attr );
+	}
 
-	$site_id = get_current_blog_id();
-	$hooked  = isset( $wp_filter['wp_get_attachment_image'] );
-	$filter  = $hooked ? $wp_filter['wp_get_attachment_image'] : new WP_Hook();
-	$skip    = new WP_Hook();
-	$skipped = false;
-	$skipper = static function ( ...$args ) use ( $filter, $attachment_id, $size, &$skipped ) {
-		$image_id   = (int) ( $args[1] ?? 0 );
-		$image_size = $args[2] ?? null;
+	$image = new WP_HTML_Tag_Processor( $html );
+	if ( ! $image->next_tag( 'IMG' ) ) {
+		return wp_get_attachment_image( $attachment_id, $size, false, $attr );
+	}
 
-		if ( ! $skipped && get_site_id() === get_current_blog_id() && $image_id === $attachment_id && $image_size === $size ) {
-			$skipped = true;
+	foreach ( [ 'loading', 'fetchpriority', 'decoding' ] as $name ) {
+		$value = $image->get_attribute( $name );
 
-			return $args[0];
+		if ( is_string( $value ) ) {
+			$attr[ $name ] = $value;
+		} else {
+			unset( $attr[ $name ] );
+		}
+	}
+
+	$marker                            = wp_generate_uuid4();
+	$attr['data-nml-thumbnail-render'] = $marker;
+	$skip_loading                      = static function ( $loading, $tag, $attributes ) use ( $marker ) {
+		return ( $attributes['data-nml-thumbnail-render'] ?? null ) === $marker ? [] : $loading;
+	};
+	$remove_marker                     = static function ( $attributes ) use ( $marker ) {
+		if ( ( $attributes['data-nml-thumbnail-render'] ?? null ) === $marker ) {
+			unset( $attributes['data-nml-thumbnail-render'] );
 		}
 
-		return $filter->apply_filters( $args[0], $args );
-	};
-	$loading = static function ( $loading_attrs, $tag_name, $attr, $context ) use ( $site_id, &$loading ) {
-		remove_filter( 'pre_wp_get_loading_optimization_attributes', $loading, PHP_INT_MAX );
-
-		// Callbacks on this filter also ran on the media site; core's computation runs on the current site instead.
-		return with_blog(
-			$site_id,
-			static function () use ( $tag_name, $attr, $context ) {
-				return wp_get_loading_optimization_attributes( $tag_name, $attr, $context );
-			}
-		);
+		return $attributes;
 	};
 
-	$skip->add_filter( 'wp_get_attachment_image', $skipper, PHP_INT_MIN, 5 );
-	add_filter( 'pre_wp_get_loading_optimization_attributes', $loading, PHP_INT_MAX, 4 );
-	$wp_filter['wp_get_attachment_image'] = $skip; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restored below.
+	add_filter( 'pre_wp_get_loading_optimization_attributes', $skip_loading, PHP_INT_MAX, 3 );
+	add_filter( 'wp_get_attachment_image_attributes', $remove_marker, PHP_INT_MIN );
 
 	try {
-		return with_media_site(
-			static function () use ( $attachment_id, $size, $attr ) {
-				return wp_get_attachment_image( $attachment_id, $size, false, $attr );
-			}
-		);
+		return wp_get_attachment_image( $attachment_id, $size, false, $attr );
 	} finally {
-		remove_filter( 'pre_wp_get_loading_optimization_attributes', $loading, PHP_INT_MAX );
-
-		// Keep callbacks that were added to the filter during the render.
-		foreach ( $skip->callbacks as $priority => $callbacks ) {
-			foreach ( $callbacks as $callback ) {
-				if ( $skipper !== $callback['function'] ) {
-					$filter->add_filter( 'wp_get_attachment_image', $callback['function'], $priority, $callback['accepted_args'] );
-				}
-			}
-		}
-
-		if ( $hooked || $filter->callbacks ) {
-			$wp_filter['wp_get_attachment_image'] = $filter; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restores the filter.
-		} else {
-			unset( $wp_filter['wp_get_attachment_image'] );
-		}
+		remove_filter( 'pre_wp_get_loading_optimization_attributes', $skip_loading, PHP_INT_MAX );
+		remove_filter( 'wp_get_attachment_image_attributes', $remove_marker, PHP_INT_MIN );
 	}
 }
 
@@ -339,6 +254,7 @@ function render_post_thumbnail( int $attachment_id, $size, $attr ): string {
  * @param WP_Query $query The query.
  */
 function start_loop( $query ) {
+	$query->network_media_library_thumbnail_loop_primed = false;
 	running_loops( $query, true );
 }
 add_action( 'loop_start', __NAMESPACE__ . '\start_loop' );
@@ -564,171 +480,77 @@ function filter_post_gallery( string $output, $attr, int $instance ): string { /
 add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
 
 /**
- * Adds width, height, srcset and sizes attributes to content images from the network media library site.
+ * Resolves dimensions against media site metadata before core computes loading attributes.
  *
- * Core's `wp_filter_content_tags()` looks up each `wp-image-{ID}` image on the current site, where an attachment from
- * the media site doesn't exist. This runs core's width and height, and srcset and sizes steps for those images on the
- * media site, with one switch for the content and one query for their attachments. Core's filter then finds these
- * attributes in place and skips the steps, and adds the loading attributes and runs `wp_content_img_tag` for every
- * image on the current site, in document order. Images that the `network-media-library/is_media_site_attachment`
- * filter marks as local are left to core.
+ * The dimensions filter still fires when the content site has no metadata. Unlike a metadata override, this leaves
+ * local attachment reads alone and cannot make core build a srcset using the content site's upload base URL.
  *
- * The plugin runs this on the content hooks right before core's filter. Code that calls `wp_filter_content_tags()`
- * directly can call this first, with the same context.
- *
- * @param string      $content The HTML content.
- * @param string|null $context Optional. Context passed to core's filters. Defaults to the current filter.
- * @return string The content with the attributes added to media site images.
+ * @param array|false $dimensions    Width and height calculated on the current site.
+ * @param string      $image_src     The image source.
+ * @param array|false $image_meta    The current site's image metadata.
+ * @param int         $attachment_id The image attachment ID.
+ * @return array|false Width and height, if found.
  */
-function add_media_image_attributes( $content, $context = null ) {
-	if ( null === $context ) {
-		$context = current_filter();
+function filter_content_image_dimensions( $dimensions, $image_src, $image_meta, $attachment_id ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the filter callback signature.
+	if ( ! should_switch_for_attachment( $attachment_id ) ) {
+		return $dimensions;
 	}
 
-	if ( is_media_site() || get_site_id() === get_current_blog_id() || ! is_string( $content ) || false === stripos( $content, 'wp-image-' ) || ! preg_match_all( '/<img\s[^>]+>/', $content, $matches ) ) {
-		return $content;
-	}
-
-	$images = [];
-
-	foreach ( $matches[0] as $image ) {
-		if ( ! preg_match( '/wp-image-([0-9]+)/i', $image, $class_id ) ) {
-			continue;
-		}
-
-		$attachment_id = absint( $class_id[1] );
-		$add_size      = ( false === strpos( $image, ' width=' ) && false === strpos( $image, ' height=' ) );
-		$add_srcset    = ( false === strpos( $image, ' srcset=' ) );
-
-		if ( ( $add_size || $add_srcset ) && is_media_site_attachment( $attachment_id ) ) {
-			$images[ $image ] = $attachment_id;
-		}
-	}
-
-	if ( ! $images ) {
-		return $content;
-	}
-
-	$filtered_images = with_media_site(
-		static function () use ( $images, $context ) {
-			$attachment_ids = array_unique( array_values( $images ) );
-
-			if ( count( $attachment_ids ) > 1 ) {
-				_prime_post_caches( $attachment_ids, false, true );
-			}
-
-			$filtered_images = [];
-
-			foreach ( $images as $image => $attachment_id ) {
-				$filtered_image = $image;
-
-				if ( false === strpos( $filtered_image, ' width=' ) && false === strpos( $filtered_image, ' height=' ) ) {
-					$filtered_image = wp_img_tag_add_width_and_height_attr( $filtered_image, $context, $attachment_id );
-				}
-
-				if ( false === strpos( $filtered_image, ' srcset=' ) ) {
-					$filtered_image = wp_img_tag_add_srcset_and_sizes_attr( $filtered_image, $context, $attachment_id );
-				}
-
-				if ( $filtered_image !== $image ) {
-					$filtered_images[ $image ] = $filtered_image;
-				}
-			}
-
-			return $filtered_images;
+	return with_media_site(
+		static function () use ( $image_src, $attachment_id ) {
+			return wp_image_src_get_dimensions( $image_src, wp_get_attachment_metadata( $attachment_id ), $attachment_id );
 		}
 	);
-
-	return $filtered_images ? strtr( $content, $filtered_images ) : $content;
 }
 
 /**
- * Adds attributes to media site images in content right before core's `wp_filter_content_tags()` filters it.
- *
- * `position_content_media_images()` hooks this right before core's filter. It does nothing once core's filter is no
- * longer hooked, for example when a callback removed it while the content was being filtered.
- *
- * @param string $content The content.
- * @return string The content with the attributes added to media site images.
- */
-function filter_content_media_images( $content ) {
-	$hook = current_filter();
-
-	if ( false === has_filter( $hook, 'wp_filter_content_tags' ) ) {
-		return $content;
-	}
-
-	return add_media_image_attributes( $content, $hook );
-}
-
-/**
- * Hooks `filter_content_media_images()` right before core's `wp_filter_content_tags()` when a content hook runs.
- *
- * Core hooked `wp_filter_content_tags()` to `the_content` at priority 10 in WordPress 5.5, after the other callbacks
- * at 10, and hooks it at 12 in later versions, and sites can move or remove it. This runs first on each content hook and puts
- * the plugin's callback right before core's, at the same priority, so it sees the content that core sees and core
- * adds loading attributes after it. When core's filter isn't hooked, the plugin's callback is removed, as
- * `wp_trim_excerpt()` does with core's while it builds an excerpt.
- *
- * @param string $content The content.
- * @return string The unchanged content.
- */
-function position_content_media_images( $content ) {
-	global $wp_filter;
-
-	$hook_name = current_filter();
-	$callback  = __NAMESPACE__ . '\filter_content_media_images';
-	$priority  = has_filter( $hook_name, 'wp_filter_content_tags' );
-	$current   = has_filter( $hook_name, $callback );
-
-	if ( false !== $current && $current !== $priority ) {
-		remove_filter( $hook_name, $callback, $current );
-	}
-
-	if ( false === $priority ) {
-		return $content;
-	}
-
-	// WP_Hook runs the callbacks of a priority in the order of this list, and reads it when it reaches the priority.
-	$callbacks = $wp_filter[ $hook_name ]->callbacks[ $priority ];
-	unset( $callbacks[ $callback ] );
-	$position = (int) array_search( 'wp_filter_content_tags', array_keys( $callbacks ), true );
-
-	$wp_filter[ $hook_name ]->callbacks[ $priority ] = array_slice( $callbacks, 0, $position, true ) + [
-		$callback => [
-			'function'      => $callback,
-			'accepted_args' => 1,
-		],
-	] + array_slice( $callbacks, $position, null, true );
-
-	return $content;
-}
-foreach ( [ 'the_content', 'the_excerpt', 'widget_text_content', 'widget_block_content' ] as $content_hook ) {
-	add_filter( $content_hook, __NAMESPACE__ . '\position_content_media_images', PHP_INT_MIN );
-}
-unset( $content_hook );
-
-/**
- * Stops core from looking up a content image from the network media library site on the current site.
- *
- * `add_media_image_attributes()` adds these attributes on the media site. When it couldn't, the current site has no
- * such attachment, or an unrelated one with the same ID.
+ * Stops core from adding responsive attributes from an unrelated local attachment.
  *
  * @param bool   $add           Whether to add the attributes.
- * @param string $image         The HTML `img` tag.
+ * @param string $image         The HTML img tag.
  * @param string $context       Additional context.
  * @param int    $attachment_id The image attachment ID.
  * @return bool Whether to add the attributes.
  */
 function skip_local_image_lookup( $add, $image, $context, $attachment_id ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the filter callback signature.
-	if ( true === $add && should_switch_for_attachment( $attachment_id ) ) {
-		return false;
+	return true === $add && should_switch_for_attachment( $attachment_id ) ? false : $add;
+}
+add_filter( 'wp_img_tag_add_srcset_and_sizes_attr', __NAMESPACE__ . '\skip_local_image_lookup', PHP_INT_MAX, 4 );
+
+/**
+ * Adds responsive sources to an individual content image after core has processed its loading attributes.
+ *
+ * @param string $image         The HTML img tag.
+ * @param string $context       The context of the call to wp_filter_content_tags().
+ * @param int    $attachment_id The image attachment ID.
+ * @return string Image markup.
+ */
+function filter_content_image_tag( $image, $context, $attachment_id ) {
+	if ( false !== strpos( $image, ' srcset=' ) || ! should_switch_for_attachment( $attachment_id ) ) {
+		return $image;
 	}
 
-	return $add;
+	$filtered = with_media_site(
+		static function () use ( $image, $context, $attachment_id ) {
+			return wp_img_tag_add_srcset_and_sizes_attr( $image, $context, $attachment_id );
+		}
+	);
+
+	// Core's auto-sizes pass ran before the newly calculated sizes were available.
+	if ( $filtered !== $image && false === strpos( $image, ' sizes=' ) && function_exists( 'wp_img_tag_add_auto_sizes' ) ) {
+		$filtered = wp_img_tag_add_auto_sizes( $filtered );
+	}
+
+	return $filtered;
 }
-add_filter( 'wp_img_tag_add_width_and_height_attr', __NAMESPACE__ . '\skip_local_image_lookup', PHP_INT_MAX, 4 );
-add_filter( 'wp_img_tag_add_srcset_and_sizes_attr', __NAMESPACE__ . '\skip_local_image_lookup', PHP_INT_MAX, 4 );
+
+if ( is_wp_version_compatible( '6.0' ) ) {
+	add_filter( 'wp_image_src_get_dimensions', __NAMESPACE__ . '\filter_content_image_dimensions', PHP_INT_MAX, 4 );
+	add_filter( 'wp_content_img_tag', __NAMESPACE__ . '\filter_content_image_tag', 0, 3 );
+} else {
+	// Without wp_content_img_tag, keep explicit dimensions and srcset and skip local metadata for shared IDs.
+	add_filter( 'wp_img_tag_add_width_and_height_attr', __NAMESPACE__ . '\skip_local_image_lookup', PHP_INT_MAX, 4 );
+}
 
 /**
  * Filters the custom logo output so a logo from the network media library site is shown.

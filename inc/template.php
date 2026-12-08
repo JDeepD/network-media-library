@@ -16,9 +16,6 @@
  *   without a preview, core goes on to downsize the ID on the current site and can return an unrelated image.
  * - `has_custom_logo()`: use `has_custom_logo()` in this namespace.
  * - `wp_get_attachment_image()` called directly, for alt text, srcset and sizes: use `get_attachment_image()`.
- * - `wp_filter_content_tags()` called directly: call `add_media_image_attributes()` on the content first. Core calls
- *   it directly for block templates, template parts and the full content in the Latest Posts block, so images from
- *   the media site there get no width, height, srcset or sizes.
  * - `wp_get_attachment_link()`, `wp_get_attachment_metadata()`, `get_attached_file()`, `wp_mime_type_icon()`,
  *   and `get_post()` or `get_post_meta()` for an attachment.
  *

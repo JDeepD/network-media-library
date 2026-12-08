@@ -51,22 +51,35 @@ Use these functions instead, or call the core function inside `Network_Media_Lib
 * `Network_Media_Library\downsize_image( $attachment_id, $size )`
 * `Network_Media_Library\get_attachment_image( $attachment_id, $size, $icon, $attr )`
 * `Network_Media_Library\has_custom_logo( $blog_id )`
-* `Network_Media_Library\add_media_image_attributes( $content, $context )` adds width, height, `srcset` and `sizes` to media site images in HTML. Call it before your own call to `wp_filter_content_tags()`, with the same context.
 * `Network_Media_Library\prime_post_thumbnail_caches( $posts )` loads the featured images of a list of posts in one batch.
 
 These work without changes: `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`, `get_the_post_thumbnail()`, `the_post_thumbnail()`, the Post Featured Image block, `get_the_post_thumbnail_url()`, `get_custom_logo()` (also for another site from a media site request), images in post content, excerpts and widgets, and the gallery shortcode.
 
-Known limits:
+### Rendering behavior
 
-* Featured images render on the media site inside `wp_get_attachment_image()`, so most callbacks there (such as `wp_get_attachment_image_attributes`, `wp_calculate_image_srcset` or `wp_get_attachment_image_src`) run on the media site. A callback there that reads the post's site, for example another post's featured image, must switch back to that site itself. Callbacks on `begin_fetch_post_thumbnail_html`, `end_fetch_post_thumbnail_html`, `post_thumbnail_html` and `wp_get_attachment_image` run once, on the post's site, with the rendered image. From WordPress 6.4, the loading attributes (`loading`, `fetchpriority`, `decoding`) are computed on the post's site too, with their filters; callbacks on `pre_wp_get_loading_optimization_attributes` also run once on the media site, where their result is replaced.
-* Core's own fetch of a featured image still runs on the post's site before the plugin renders it: callbacks on `image_downsize` that run before the plugin's, such as the WordPress VIP resizer, run once there, and callbacks on `wp_get_attachment_image_src` run there with an empty image.
-* Core checks each featured image with `wp_attachment_is_image()` on the post's site before any filter runs, and doesn't cache an attachment it can't find, so each featured image from the media site costs one query on the post's site, even when the media site's cache is warm. A resizer that checks `wp_attachment_is_image()` itself, as the WordPress VIP one does, adds a second query.
-* `wp_get_attachment_image_src()` with `$icon = true` for a media site attachment without an image, such as a PDF without a preview, downsizes once on the post's site and twice on the media site: once to find there's no image, and once more in core's icon lookup.
-* Featured images load from the media site in one batch when the first one renders in a loop: the main loop, custom `WP_Query` loops (also nested ones), and blocks that loop over a query: Query Loop, and Latest Posts from WordPress 7.1. All loops running on the site load together, and a loop loads again when its query runs again with other posts. Posts listed without a loop aren't batched, such as REST API collections, a `foreach` over `get_posts()`, or Latest Posts before WordPress 7.1; call `prime_post_thumbnail_caches()` for your own lists.
-* Media site images in content get their width, height, `srcset` and `sizes` right before core's `wp_filter_content_tags()`, at the same priority, wherever it's hooked, so core adds loading attributes after them. A callback that moves core's filter while the content is being filtered isn't followed until the next time. Core calls `wp_filter_content_tags()` directly for block templates, template parts and the full post content in the Latest Posts block, so media site images there get no width, height, `srcset` or `sizes`.
-* A gallery renders from the media site unless every attachment it lists is marked as local, so one gallery can't mix local and media site attachments.
-* A `wp_img_tag_add_width_and_height_attr` or `wp_img_tag_add_srcset_and_sizes_attr` callback runs on the media site for a media site image. If it turns the attribute off, core asks again on the post's site, where the attribute is still missing, and the plugin turns it off there too.
-* In WordPress 5.5, which has no `wp_get_attachment_image` filter, a featured image from the media site renders from `post_thumbnail_html`, after `end_fetch_post_thumbnail_html`, so filters that plugins add only between the two fetch actions don't apply to it.
+* Featured images render first through core on the post's site, then on the media site in `post_thumbnail_html`. The replacement reads alt text and responsive sizes from the media site. Callbacks on `wp_get_attachment_image` and `wp_get_attachment_image_attributes` can run on both sites. In the first pass the attachment post passed to the attributes filter can be missing or have the same ID as an unrelated local post. Filters installed only between `begin_fetch_post_thumbnail_html` and `end_fetch_post_thumbnail_html` run during the first pass. The final `post_thumbnail_html` callbacks run on the post's site and receive the replacement.
+* From WordPress 6.4, the replacement keeps `loading`, `fetchpriority` and `decoding` from core's first fetch in featured-image context. The media-site render skips a second loading calculation for that image. WordPress 5.5 through 6.3 use core's attachment-image loading behavior for the replacement.
+* Direct `wp_get_attachment_image_src()` calls for a shared JPEG downsize once on each site. For attachments without an image, such as a PDF without a preview, passing `$icon = true` adds a second media-site downsize during core's icon lookup.
+* Featured images load from the media site in one batch at the first featured image in the main loop, custom `WP_Query` loops (including nested loops), Query Loop, and Latest Posts from WordPress 7.1. Running loops on the same site batch together. Each loop checks its results once, including when a query runs again. Use `prime_post_thumbnail_caches()` for REST collections, `foreach` over `get_posts()`, and other lists outside a loop.
+* From WordPress 6.0, content images get width and height before core calculates loading attributes. Responsive sources are generated afterward on the media site, including in excerpts, widgets, REST `content.rendered`, block templates, and template parts that call `wp_filter_content_tags()`. WordPress 5.5 through 5.9 keep attributes already in the markup and skip automatic dimensions and responsive sources for shared images.
+* The content width and height decision filter runs on the content site. For a shared image, the srcset decision filter can run on both sites. The media-site decision governs the generated srcset, and the media-site metadata lookup uses WordPress's object cache.
+* A gallery renders from the media site unless every attachment it lists is marked as local. Each gallery uses a single site.
+
+### Rendering performance
+
+Measured on WordPress 7.1.5 and PHP 8.3 with no local attachment ID collisions. SQL counts cover `posts` and `postmeta` on the two sites. Switch counts are trips to the media site, each with a matching restore. The cold runs clear the attachment caches and keep the content post warm. The featured-image runs are outside a loop, so the cold case excludes loop priming.
+
+| Render | `master` content / media SQL | This version content / media SQL | `master` switches | This version switches |
+| --- | ---: | ---: | ---: | ---: |
+| Featured image, cold | 4 / 2 | 3 / 2 | 1 | 3 |
+| Featured image, warm | 3 / 0 | 2 / 0 | 1 | 3 |
+| Featured image, warm with VIP-style resizer | 4 / 0 | 3 / 0 | 1 | 3 |
+| Content block, 1 image, cold | 0 / 1 | 1 / 1 | 1 | 2 |
+| Content block, 1 image, warm | 0 / 0 | 0 / 0 | 1 | 2 |
+| Content block, 5 images, cold | 2 / 2 | 2 / 5 | 1 | 10 |
+| Content block, 5 images, warm | 1 / 0 | 1 / 0 | 1 | 10 |
+
+The featured-image replacement adds one media-site render after the two switches that resolve the image source for core's first fetch. In content, each shared image can switch for dimensions and again for responsive sources. Core's per-image hooks do not expose the whole attachment list for a media-site batch. Existing width and height or srcset can skip the corresponding switch.
 
 ## Usage
 

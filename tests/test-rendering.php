@@ -9,7 +9,7 @@ namespace Network_Media_Library\Tests;
 
 use RuntimeException;
 use WP_Query;
-use function Network_Media_Library\add_media_image_attributes;
+use WP_REST_Request;
 use function Network_Media_Library\attachment_is_image;
 use function Network_Media_Library\downsize_image;
 use function Network_Media_Library\filter_post_gallery;
@@ -316,11 +316,12 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		$this->assertSame(
 			[
-				[ $this->media_site_id, $media_id, 'the_content' ],
 				[ $this->content_site_id, $local_id, 'the_content' ],
+				[ $this->content_site_id, $media_id, 'the_content' ],
+				[ $this->media_site_id, $media_id, 'the_content' ],
 			],
 			$srcset_calls,
-			'Each image is asked once, by the site that stores it.'
+			'The shared image skips the local lookup and gets a srcset from the media site.'
 		);
 		$this->assertSame(
 			[
@@ -440,20 +441,62 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Themes that call wp_filter_content_tags() directly can add media site image attributes first.
+	 * A direct content tag pass adds shared attributes in a block template.
 	 */
-	public function test_add_media_image_attributes_for_direct_content_tag_filtering() {
+	public function test_direct_content_tag_filtering_adds_media_attributes() {
 		list( $attachment_id, $url ) = $this->create_media_image();
 		$medium_url                  = $this->get_media_image_url( $attachment_id, 'medium' );
 		$image                       = '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />';
 
-		$without = wp_filter_content_tags( $image, 'template' );
-		$with    = wp_filter_content_tags( add_media_image_attributes( $image, 'template' ), 'template' );
+		$html = wp_filter_content_tags( $image, 'template' );
 
-		$this->assertStringNotContainsString( 'srcset=', $without, 'Core finds no attachment on the content site.' );
-		$this->assertStringContainsString( esc_url( $medium_url ) . ' 300w', $with );
-		$this->assertStringContainsString( 'width="640" height="480"', $with );
+		$this->assertStringContainsString( esc_url( $medium_url ) . ' 300w', $html );
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
 		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+	}
+
+	/**
+	 * A generated Latest Posts excerpt leaves the surrounding article's image filtering intact.
+	 */
+	public function test_latest_posts_excerpt_keeps_surrounding_image_attributes() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$medium_url                  = $this->get_media_image_url( $attachment_id, 'medium' );
+		$latest_post                 = self::factory()->post->create(
+			[
+				'post_content' => 'Generated latest post excerpt.',
+				'post_excerpt' => '',
+			]
+		);
+		$category                    = $this->create_category_for_posts( [ $latest_post ] );
+		$block                       = '<!-- wp:latest-posts {"displayPostContent":true,"displayPostContentRadio":"excerpt","categories":[{"id":' . $category . '}]} /-->';
+		$image                       = '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />';
+
+		$html = apply_filters( 'the_content', $block . '<p>' . $image . '</p>' );
+
+		$this->assertStringContainsString( 'Generated latest post excerpt.', $html );
+		$this->assertStringContainsString( esc_url( $medium_url ) . ' 300w', $html );
+		$this->assertStringContainsString( 'sizes="auto, ', $html );
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
+	}
+
+	/**
+	 * The REST API's content.rendered field includes responsive media site images.
+	 */
+	public function test_rest_rendered_content_adds_media_attributes() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$medium_url                  = $this->get_media_image_url( $attachment_id, 'medium' );
+		$post_id                     = self::factory()->post->create(
+			[ 'post_content' => '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />' ]
+		);
+		$request                     = new WP_REST_Request( 'GET', '/wp/v2/posts/' . $post_id );
+		$request->set_query_params( [ '_fields' => 'content' ] );
+
+		$response = rest_do_request( $request );
+		$this->assertSame( 200, $response->get_status() );
+
+		$html = $response->get_data()['content']['rendered'];
+		$this->assertStringContainsString( esc_url( $medium_url ) . ' 300w', $html );
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
 	}
 
 	/**
@@ -499,6 +542,44 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * A shared attachment wins over a local attachment with the same ID in content and featured images.
+	 */
+	public function test_image_attributes_use_the_media_site_when_attachment_ids_collide() {
+		list( $media_id, $url ) = $this->create_media_image();
+		$this->update_media_meta( $media_id, '_wp_attachment_image_alt', 'Shared alt' );
+
+		$local_id = wp_insert_attachment(
+			[
+				'post_mime_type' => 'image/jpeg',
+				'import_id'      => $media_id,
+			],
+			'local.jpg'
+		);
+		$this->assertSame( $media_id, $local_id );
+		update_post_meta( $local_id, '_wp_attachment_image_alt', 'Local alt' );
+		wp_update_attachment_metadata(
+			$local_id,
+			[
+				'file'   => wp_basename( $url ),
+				'width'  => 120,
+				'height' => 90,
+			]
+		);
+
+		$image = '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $media_id . '" />';
+		$html  = wp_filter_content_tags( $image, 'the_content' );
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
+		$this->assertStringContainsString( esc_url( $this->get_media_image_url( $media_id, 'medium' ) ) . ' 300w', $html );
+
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, '_thumbnail_id', $media_id );
+		$html = get_the_post_thumbnail( $post_id, 'full' );
+		$this->assertStringContainsString( 'alt="Shared alt"', $html );
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
+		$this->assertStringContainsString( 'srcset=', $html );
+	}
+
+	/**
 	 * A featured image the site marks as local is rendered from the local site without switching.
 	 */
 	public function test_post_thumbnail_marked_local_renders_locally() {
@@ -530,8 +611,13 @@ class Test_Rendering extends Multisite_Test_Case {
 	public function test_post_thumbnail_exception_while_rendering_restores_the_site() {
 		list( $attachment_id ) = $this->create_media_image();
 		$post_id               = self::factory()->post->create();
-		$throw                 = static function () {
-			throw new RuntimeException( 'Attributes failed.' );
+		$media_site_id         = $this->media_site_id;
+		$throw                 = static function ( $attr ) use ( $media_site_id ) {
+			if ( get_current_blog_id() === $media_site_id ) {
+				throw new RuntimeException( 'Attributes failed.' );
+			}
+
+			return $attr;
 		};
 
 		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
@@ -693,12 +779,14 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Filters added when a featured image starts and removed when it ends apply to the media site render.
+	 * Filters scoped to the core fetch run on the content site during that fetch.
 	 */
-	public function test_post_thumbnail_render_uses_filters_added_for_the_fetch() {
+	public function test_post_thumbnail_fetch_runs_filters_added_for_the_fetch() {
 		list( $attachment_id ) = $this->create_media_image();
 		$post_id               = self::factory()->post->create();
-		$attributes            = static function ( $attr ) {
+		$sites                 = [];
+		$attributes            = static function ( $attr ) use ( &$sites ) {
+			$sites[]           = get_current_blog_id();
 			$attr['data-site'] = get_current_blog_id();
 
 			return $attr;
@@ -716,7 +804,8 @@ class Test_Rendering extends Multisite_Test_Case {
 		add_action( 'end_fetch_post_thumbnail_html', $end );
 		$html = get_the_post_thumbnail( $post_id, 'medium' );
 
-		$this->assertStringContainsString( 'data-site="' . $this->media_site_id . '"', $html );
+		$this->assertSame( [ $this->content_site_id ], $sites );
+		$this->assertStringNotContainsString( 'data-site=', $html );
 		$this->assertFalse( has_filter( 'wp_get_attachment_image_attributes', $attributes ) );
 	}
 
@@ -731,7 +820,7 @@ class Test_Rendering extends Multisite_Test_Case {
 		$this->update_media_meta( $attachment_id, '_wp_attachment_image_alt', 'A canola field' );
 		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
 
-		remove_filter( 'wp_get_attachment_image', 'Network_Media_Library\\filter_wp_get_attachment_image', PHP_INT_MIN );
+		remove_all_filters( 'wp_get_attachment_image' );
 		$html = get_the_post_thumbnail( $post_id, 'medium', [ 'class' => 'custom' ] );
 
 		$this->assertStringContainsString( 'src="' . esc_url( $medium_url ) . '"', $html );
@@ -742,9 +831,9 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
-	 * The hooks around a featured image run once, on the content site, and see the image rendered on the media site.
+	 * The core fetch, media render, and final HTML each expose their own site to callbacks.
 	 */
-	public function test_post_thumbnail_hooks_run_once_on_the_content_site() {
+	public function test_post_thumbnail_hooks_run_on_the_expected_sites() {
 		list( $attachment_id ) = $this->create_media_image();
 		$post_id               = self::factory()->post->create();
 		$calls                 = [];
@@ -775,32 +864,35 @@ class Test_Rendering extends Multisite_Test_Case {
 		$this->assertStringContainsString( 'srcset="', $html );
 		$this->assertSame( [ [ $this->content_site_id, $post_id ] ], $calls['begin_fetch_post_thumbnail_html'] );
 		$this->assertSame( [ [ $this->content_site_id, $post_id ] ], $calls['end_fetch_post_thumbnail_html'] );
-		$this->assertSame( [ [ $this->content_site_id, $html ] ], $calls['wp_get_attachment_image'], 'The image filter runs once, with the final image.' );
+		$this->assertSame( [ $this->content_site_id, $this->media_site_id ], array_column( $calls['wp_get_attachment_image'], 0 ) );
+		$this->assertStringNotContainsString( 'srcset=', $calls['wp_get_attachment_image'][0][1] );
+		$this->assertSame( $html, $calls['wp_get_attachment_image'][1][1] );
+		$this->assertStringNotContainsString( 'data-nml-thumbnail-render', $html );
 		$this->assertSame( [ [ $this->content_site_id, $html ] ], $calls['post_thumbnail_html'] );
 		$this->assertCount( 1, $calls['wp_get_loading_optimization_attributes'] );
 		$this->assertSame( $this->content_site_id, $calls['wp_get_loading_optimization_attributes'][0][0] );
 	}
 
 	/**
-	 * Other images rendered during a featured image render still run the image filter, and filters added then stay.
+	 * Attachment image filters added and removed inside the media render take effect immediately.
 	 */
-	public function test_post_thumbnail_render_skips_the_image_filter_only_for_its_image() {
-		list( $attachment_id )       = $this->create_media_image();
-		list( $other_attachment_id ) = $this->create_media_image();
-		$post_id                     = self::factory()->post->create();
-		$other_html                  = null;
-		$rendering_other             = false;
-		$mark                        = static function ( $html ) {
-			return $html ? $html . '<!-- marked -->' : $html;
+	public function test_post_thumbnail_render_respects_filter_changes() {
+		list( $attachment_id ) = $this->create_media_image();
+		$post_id               = self::factory()->post->create();
+		$media_site_id         = $this->media_site_id;
+		$removed               = null;
+		$calls                 = [];
+		$old                   = static function ( $html ) {
+			return $html . '<!-- old -->';
 		};
-		$added                       = static function ( $html ) {
-			return $html;
+		$added                 = static function ( $html ) use ( &$calls ) {
+			$calls[] = get_current_blog_id();
+
+			return $html . '<!-- added -->';
 		};
-		$attributes                  = static function ( $attr ) use ( $other_attachment_id, $added, &$other_html, &$rendering_other ) {
-			if ( ! $rendering_other && null === $other_html ) {
-				// Runs on the media site, inside the featured image render.
-				$rendering_other = true;
-				$other_html      = wp_get_attachment_image( $other_attachment_id, 'thumbnail' );
+		$attributes            = static function ( $attr ) use ( $media_site_id, $old, $added, &$removed ) {
+			if ( get_current_blog_id() === $media_site_id ) {
+				$removed = remove_filter( 'wp_get_attachment_image', $old );
 				add_filter( 'wp_get_attachment_image', $added );
 			}
 
@@ -808,17 +900,129 @@ class Test_Rendering extends Multisite_Test_Case {
 		};
 
 		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+		add_filter( 'wp_get_attachment_image', $old );
+		add_filter( 'wp_get_attachment_image_attributes', $attributes );
 
+		$html = get_the_post_thumbnail( $post_id, 'medium' );
+
+		$this->assertTrue( $removed );
+		$this->assertFalse( has_filter( 'wp_get_attachment_image', $old ) );
+		$this->assertSame( 10, has_filter( 'wp_get_attachment_image', $added ) );
+		$this->assertSame( [ $media_site_id ], $calls );
+		$this->assertSame( 1, substr_count( $html, '<!-- added -->' ) );
+		$this->assertStringNotContainsString( '<!-- old -->', $html );
+	}
+
+	/**
+	 * Removing all attachment image filters in the media render stays in effect.
+	 */
+	public function test_post_thumbnail_render_respects_remove_all_image_filters() {
+		list( $attachment_id ) = $this->create_media_image();
+		$post_id               = self::factory()->post->create();
+		$media_site_id         = $this->media_site_id;
+		$calls                 = [];
+		$mark                  = static function ( $html ) use ( &$calls ) {
+			$calls[] = get_current_blog_id();
+
+			return $html . '<!-- marked -->';
+		};
+
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+		add_filter( 'wp_get_attachment_image', $mark );
+		add_filter(
+			'wp_get_attachment_image_attributes',
+			static function ( $attr ) use ( $media_site_id ) {
+				if ( get_current_blog_id() === $media_site_id ) {
+					remove_all_filters( 'wp_get_attachment_image' );
+				}
+
+				return $attr;
+			}
+		);
+
+		$html = get_the_post_thumbnail( $post_id, 'medium' );
+
+		$this->assertFalse( has_filter( 'wp_get_attachment_image', $mark ) );
+		$this->assertSame( [ $this->content_site_id ], $calls );
+		$this->assertStringNotContainsString( '<!-- marked -->', $html );
+	}
+
+	/**
+	 * A same-image render nested inside a featured image runs its own image filters.
+	 */
+	public function test_post_thumbnail_same_attachment_can_render_inside_its_image_filter() {
+		list( $attachment_id ) = $this->create_media_image();
+		$post_id               = self::factory()->post->create();
+		$media_site_id         = $this->media_site_id;
+		$inner_html            = null;
+		$mark                  = static function ( $html ) {
+			return $html . '<!-- marked -->';
+		};
+		$attributes            = static function ( $attr ) use ( $media_site_id, $attachment_id, &$inner_html ) {
+			if ( get_current_blog_id() === $media_site_id && ! isset( $attr['data-nested'] ) ) {
+				$inner_html = wp_get_attachment_image( $attachment_id, 'medium', false, [ 'data-nested' => '1' ] );
+			}
+
+			return $attr;
+		};
+
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
 		add_filter( 'wp_get_attachment_image', $mark );
 		add_filter( 'wp_get_attachment_image_attributes', $attributes );
-		$html = get_the_post_thumbnail( $post_id, 'medium' );
-		remove_filter( 'wp_get_attachment_image_attributes', $attributes );
 
-		$this->assertSame( 1, substr_count( $html, '<!-- marked -->' ), 'The featured image runs the image filter once.' );
-		$this->assertStringEndsWith( '<!-- marked -->', $other_html, 'Another image rendered meanwhile runs the image filter.' );
-		$this->assertSame( 10, has_filter( 'wp_get_attachment_image', $added ), 'A filter added during the render stays.' );
-		$this->assertSame( 10, has_filter( 'wp_get_attachment_image', $mark ) );
-		$this->assertSame( PHP_INT_MIN, has_filter( 'wp_get_attachment_image', 'Network_Media_Library\\filter_wp_get_attachment_image' ) );
+		$html = get_the_post_thumbnail( $post_id, 'medium' );
+
+		$this->assertSame( 1, substr_count( $html, '<!-- marked -->' ) );
+		$this->assertStringEndsWith( '<!-- marked -->', $inner_html );
+		$this->assertStringNotContainsString( 'wp-post-image', $inner_html );
+	}
+
+	/**
+	 * A nested attachment rendered before featured image attributes uses its own loading policy.
+	 */
+	public function test_post_thumbnail_nested_image_keeps_its_loading_policy() {
+		list( $attachment_id )       = $this->create_media_image();
+		list( $other_attachment_id ) = $this->create_media_image();
+		$post_id                     = self::factory()->post->create();
+		$media_site_id               = $this->media_site_id;
+		$content_site_id             = $this->content_site_id;
+		$other_html                  = null;
+
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+		add_filter(
+			'get_post_metadata',
+			static function ( $value, $id, $key ) use ( $media_site_id, $attachment_id, $other_attachment_id, &$other_html ) {
+				if ( get_current_blog_id() === $media_site_id && $attachment_id === $id && '_wp_attachment_image_alt' === $key ) {
+					$other_html = wp_get_attachment_image( $other_attachment_id, 'medium' );
+				}
+
+				return $value;
+			},
+			10,
+			3
+		);
+		add_filter(
+			'wp_get_loading_optimization_attributes',
+			static function ( $attr, $tag, $image, $context ) use ( $media_site_id, $content_site_id ) {
+				if ( get_current_blog_id() === $content_site_id && 'the_post_thumbnail' === $context ) {
+					return [ 'fetchpriority' => 'high' ];
+				}
+				if ( get_current_blog_id() === $media_site_id && 'wp_get_attachment_image' === $context ) {
+					return [ 'loading' => 'lazy' ];
+				}
+
+				return [];
+			},
+			10,
+			4
+		);
+
+		$html = get_the_post_thumbnail( $post_id, 'medium' );
+
+		$this->assertStringContainsString( 'fetchpriority="high"', $html );
+		$this->assertStringNotContainsString( 'loading=', $html );
+		$this->assertStringContainsString( 'loading="lazy"', $other_html );
+		$this->assertStringNotContainsString( 'fetchpriority=', $other_html );
 	}
 
 	/**
@@ -878,9 +1082,9 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
-	 * A featured image downsizes once on the content site, before any filter can stop it, and once on the media site.
+	 * The initial fetch downsizes once on each site and the replacement downsizes on the media site.
 	 */
-	public function test_post_thumbnail_downsizes_once_on_each_site() {
+	public function test_post_thumbnail_downsizes_on_expected_sites() {
 		list( $attachment_id ) = $this->create_media_image();
 		$post_id               = self::factory()->post->create();
 		$passes                = [];
@@ -901,7 +1105,7 @@ class Test_Rendering extends Multisite_Test_Case {
 		remove_filter( 'image_downsize', $resizer, 5 );
 
 		$this->assertStringContainsString( 'src="https://resizer.example/' . $this->media_site_id . '/' . $attachment_id . '/medium"', $html );
-		$this->assertSame( [ $this->content_site_id, $this->media_site_id ], $passes );
+		$this->assertSame( [ $this->content_site_id, $this->media_site_id, $this->media_site_id ], $passes );
 	}
 
 	/**
@@ -1124,16 +1328,13 @@ class Test_Rendering extends Multisite_Test_Case {
 	 */
 	public function data_post_thumbnail_content_site_queries() {
 		return [
-			'without a resizer' => [ false, 1 ],
-			'with a resizer'    => [ true, 2 ],
+			'without a resizer' => [ false, 2 ],
+			'with a resizer'    => [ true, 3 ],
 		];
 	}
 
 	/**
-	 * A featured image costs one content site query on a warm cache, and two with a resizer like the WordPress VIP one.
-	 *
-	 * Core checks wp_attachment_is_image() on the content site before any filter runs, the VIP resizer checks it again,
-	 * and core doesn't cache an attachment it can't find.
+	 * Core looks up the missing attachment twice on a warm cache and a VIP-style resizer checks it again.
 	 *
 	 * @dataProvider data_post_thumbnail_content_site_queries
 	 *
@@ -1235,7 +1436,7 @@ class Test_Rendering extends Multisite_Test_Case {
 		remove_action( 'switch_blog', $count );
 
 		$this->assertSame( 4, substr_count( $html, 'alt="Alt ' ) );
-		$this->assertSame( 5, $media_switches, 'One switch loads both loops, then each featured image renders with one switch.' );
+		$this->assertSame( 13, $media_switches, 'One switch loads both loops, plus three switches per featured image.' );
 	}
 
 	/**
@@ -1407,8 +1608,7 @@ class Test_Rendering extends Multisite_Test_Case {
 	/**
 	 * Asserts that rendering featured images loads them from the media site in one batch.
 	 *
-	 * Core checks each image with wp_attachment_is_image() on the content site before any filter runs, and doesn't
-	 * cache a post it can't find, so the content site gets at most one query per featured image.
+	 * Core can query the content site for a missing attachment twice and for its metadata once.
 	 *
 	 * @param callable $render Renders featured images for a list of posts; see render_main_loop().
 	 */
@@ -1417,7 +1617,7 @@ class Test_Rendering extends Multisite_Test_Case {
 		$five = $this->count_featured_image_queries( $render, 5 );
 
 		$this->assertSame( $two['media'], $five['media'], 'Media site queries should not grow with the number of featured images.' );
-		$this->assertLessThanOrEqual( 3, $five['local'] - $two['local'], 'Each featured image costs at most one content site query.' );
+		$this->assertLessThanOrEqual( 9, $five['local'] - $two['local'], 'Each featured image costs at most three content site queries.' );
 	}
 
 	/**
