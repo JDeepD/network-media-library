@@ -31,6 +31,57 @@ add_filter( 'network-media-library/site_id', function( $site_id ) {
 
 For custom integrations, filter `network-media-library/ajax_actions` to change the list of authenticated AJAX actions (without the `wp_ajax_` prefix). Register this filter before Network Media Library loads, for example in an earlier mu-plugin loader. The `network-media-library/rest_routes` filter changes the list of route prefixes that switch to the media site during REST dispatch.
 
+Outside the media site, every attachment ID is treated as an attachment on the media site. If a site still uses attachments that were uploaded to it before the plugin was installed, filter `network-media-library/is_media_site_attachment` to return `false` for those IDs so they're rendered from that site. This runs for every image, so keep it cheap:
+
+```php
+add_filter( 'network-media-library/is_media_site_attachment', function( $is_media, $attachment_id, $site_id ) {
+    return $attachment_id >= 100000; // Media site attachment IDs start at 100000 on this network.
+}, 10, 3 );
+```
+
+## Template functions
+
+Some core functions look up an attachment on the current site before they run any filter, so they return `false` or the wrong data for an attachment on the media site: `wp_get_attachment_url()`, `wp_get_attachment_caption()`, `get_the_post_thumbnail_caption()`, `wp_attachment_is_image()`, `wp_attachment_is()`, `has_custom_logo()`, `wp_get_attachment_link()`, `wp_get_attachment_metadata()`, `get_attached_file()`, `wp_mime_type_icon()`, and `get_post()` or `get_post_meta()` for an attachment. A direct call to `wp_get_attachment_image()` gets the right `src` but no alt text, `srcset` or `sizes`. A direct call to `image_downsize()` for an attachment that has no image on the media site, such as a PDF without a preview, goes on to the current site and can return an unrelated image with the same ID.
+
+Use these functions instead, or call the core function inside `Network_Media_Library\with_media_site()`:
+
+* `Network_Media_Library\get_attachment_url( $attachment_id )`
+* `Network_Media_Library\get_attachment_caption( $attachment_id )`. For a featured image caption, read the thumbnail ID on the post's site first: `get_attachment_caption( get_post_thumbnail_id( $post ) )`. Calling `get_the_post_thumbnail_caption()` inside `with_media_site()` looks up the post on the media site.
+* `Network_Media_Library\attachment_is_image( $attachment_id )`
+* `Network_Media_Library\downsize_image( $attachment_id, $size )`
+* `Network_Media_Library\get_attachment_image( $attachment_id, $size, $icon, $attr )`
+* `Network_Media_Library\has_custom_logo( $blog_id )`
+* `Network_Media_Library\prime_post_thumbnail_caches( $posts )` loads the featured images of a list of posts in one batch.
+
+These work without changes: `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`, `get_the_post_thumbnail()`, `the_post_thumbnail()`, the Post Featured Image block, `get_the_post_thumbnail_url()`, `get_custom_logo()` (also for another site from a media site request), images in post content, excerpts and widgets, and the gallery shortcode.
+
+### Rendering behavior
+
+* Core first fetches the featured image on the post's site. An empty result keeps the image hidden. The final featured-image markup comes from the media-site render, which reads the shared attachment's alt text and responsive sizes. Filters installed only between `begin_fetch_post_thumbnail_html` and `end_fetch_post_thumbnail_html`, and content-site-specific changes made through `wp_get_attachment_image` or `wp_get_attachment_image_attributes`, apply to the first fetch. Themes should use `post_thumbnail_html` to change the final markup on the post's site.
+* From WordPress 6.2, the replacement copies loading attributes from the first fetch, including `fetchpriority` from WordPress 6.3. From WordPress 6.4, it also skips core's second loading calculation. WordPress 5.5 through 6.1 use core's attachment-image loading behavior for the replacement.
+* Direct `wp_get_attachment_image_src()` calls for a shared JPEG downsize once on each site. For attachments without an image, such as a PDF without a preview, passing `$icon = true` adds a second media-site downsize during core's icon lookup.
+* Featured images load from the media site in one batch at the first featured image in the main loop, custom `WP_Query` loops (including nested loops), Query Loop, and Latest Posts from WordPress 7.1. Running loops on the same site batch together. Each loop checks its results once, including when a query runs again. Use `prime_post_thumbnail_caches()` for REST collections, `foreach` over `get_posts()`, and other lists outside a loop.
+* From WordPress 6.0, content images get width and height before core calculates loading attributes. Responsive sources are generated afterward on the media site, including in excerpts, widgets, REST `content.rendered`, block templates, and template parts that call `wp_filter_content_tags()`. WordPress 5.5 through 5.9 keep attributes already in the markup and skip automatic dimensions and responsive sources for shared images.
+* Sites with legacy local uploads must configure `network-media-library/is_media_site_attachment` to return `false` for those IDs. This keeps a local `wp-image-N` class pointing to the local image when the media site has an attachment with the same ID.
+* The content width and height decision filter runs on the content site. For a shared image, the srcset decision filter can run on both sites. The media-site decision governs the generated srcset, and the media-site metadata lookup uses WordPress's object cache.
+* A gallery renders from the media site unless every attachment it lists is marked as local. Each gallery uses a single site.
+
+### Rendering performance
+
+Measured on WordPress 7.1.5 and PHP 8.3 with no local attachment ID collisions. SQL counts cover `posts` and `postmeta` on the two sites. Switch counts are trips to the media site, each with a matching restore. The cold runs clear the attachment caches and keep the content post warm. The featured-image runs are outside a loop, so the cold case excludes loop priming.
+
+| Render | `master` content / media SQL | This version content / media SQL | `master` switches | This version switches |
+| --- | ---: | ---: | ---: | ---: |
+| Featured image, cold | 4 / 2 | 3 / 2 | 1 | 3 |
+| Featured image, warm | 3 / 0 | 2 / 0 | 1 | 3 |
+| Featured image, warm with VIP-style resizer | 4 / 0 | 3 / 0 | 1 | 3 |
+| Content block, 1 image, cold | 0 / 1 | 1 / 1 | 1 | 2 |
+| Content block, 1 image, warm | 0 / 0 | 0 / 0 | 1 | 2 |
+| Content block, 5 images, cold | 2 / 2 | 2 / 2 | 1 | 11 |
+| Content block, 5 images, warm | 1 / 0 | 1 / 0 | 1 | 11 |
+
+The featured-image replacement adds one media-site render after the two switches that resolve the image source for core's first fetch. For content, excerpts, and widgets that core filters after priority 11, one switch warms the media site caches when the markup contains at least two distinct shared image IDs. Each shared image can still switch for dimensions and responsive sources. Existing width and height or srcset can skip the corresponding switch.
+
 ## Usage
 
 Use the media library on the sites on your network just as you would normally. All media will be transparently stored on and served from the chosen central media library site.

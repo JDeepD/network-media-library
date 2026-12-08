@@ -49,6 +49,7 @@ if ( ! is_multisite() ) {
 require_once __DIR__ . '/inc/core.php';
 require_once __DIR__ . '/inc/admin.php';
 require_once __DIR__ . '/inc/rendering.php';
+require_once __DIR__ . '/inc/template.php';
 require_once __DIR__ . '/inc/capabilities.php';
 require_once __DIR__ . '/inc/rest.php';
 require_once __DIR__ . '/inc/xmlrpc.php';

@@ -88,6 +88,56 @@ function with_media_site( callable $callback ) {
 }
 
 /**
+ * Returns whether an attachment ID used on the current site refers to an attachment on the network media library site.
+ *
+ * Outside the media site, every attachment ID refers to the media site by default.
+ *
+ * @param int $attachment_id Attachment ID.
+ * @return bool Whether the attachment is on the network media library site.
+ */
+function is_media_site_attachment( $attachment_id ): bool {
+	$attachment_id = (int) $attachment_id;
+
+	if ( $attachment_id <= 0 ) {
+		return false;
+	}
+
+	$site_id = get_current_blog_id();
+
+	if ( get_site_id() === $site_id ) {
+		return true;
+	}
+
+	/**
+	 * Filters whether an attachment ID used on a site refers to an attachment on the network media library site.
+	 *
+	 * Return false for attachments stored on the site itself, such as uploads from before the plugin was installed,
+	 * so they're looked up and rendered on that site. A network that reserves an ID range for the media site can
+	 * check the range here. This runs for every image, so don't query the database.
+	 *
+	 * @param bool $is_media_site_attachment Whether the ID refers to a media site attachment. Default true.
+	 * @param int  $attachment_id            Attachment ID.
+	 * @param int  $site_id                  ID of the site that uses the attachment ID.
+	 */
+	return (bool) apply_filters( 'network-media-library/is_media_site_attachment', true, $attachment_id, $site_id );
+}
+
+/**
+ * Runs a callback on the site that stores an attachment, and restores the previous context.
+ *
+ * @param int      $attachment_id Attachment ID.
+ * @param callable $callback      Callback to run.
+ * @return mixed The callback result.
+ */
+function with_attachment_site( $attachment_id, callable $callback ) {
+	if ( get_site_id() === get_current_blog_id() || ! is_media_site_attachment( $attachment_id ) ) {
+		return $callback();
+	}
+
+	return with_media_site( $callback );
+}
+
+/**
  * Returns whether or not we're currently on the network media library site, regardless of any switching that's occurred.
  *
  * `$current_blog` can be used to determine the "actual" site as it doesn't change when switching sites.
