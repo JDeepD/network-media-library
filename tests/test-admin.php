@@ -13,6 +13,28 @@ namespace Network_Media_Library\Tests;
 class Test_Admin extends Multisite_Test_Case {
 
 	/**
+	 * Resets list-mode static state and dynamic hooks so a failure cannot cascade.
+	 */
+	public function tear_down() {
+		try {
+			parent::tear_down();
+		} finally {
+			\Network_Media_Library\media_list_query_switched( false );
+			\Network_Media_Library\media_list_loop_query( 'clear' );
+			if ( function_exists( 'Network_Media_Library\\deleting_media_attachment_ids' ) ) {
+				\Network_Media_Library\deleting_media_attachment_ids( 'clear' );
+			}
+			\Network_Media_Library\image_size_options_cache( 'clear', (int) $this->media_site_id );
+			\Network_Media_Library\image_size_options_cache( 'clear', (int) $this->content_site_id );
+			remove_filter( 'pre_handle_404', 'Network_Media_Library\\restore_after_media_list_query', 0 );
+			remove_action( 'wp', 'Network_Media_Library\\restore_after_media_list_wp', 0 );
+			remove_action( 'loop_start', 'Network_Media_Library\\switch_for_media_list_loop', 0 );
+			remove_action( 'loop_end', 'Network_Media_Library\\restore_after_media_list_loop', 999 );
+			remove_action( 'loop_no_results', 'Network_Media_Library\\restore_after_media_list_loop', 999 );
+		}
+	}
+
+	/**
 	 * The media modal attachment query switches to the media site.
 	 */
 	public function test_query_attachments_ajax_action_switches_to_media_site() {
@@ -118,22 +140,202 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
-	 * A media-site editor receives editLink for another user's attachment.
+	 * Keeping editLink for another user's attachment requires both cross-site and media-site edit permission.
 	 */
 	public function test_prepare_attachment_keeps_edit_link_for_media_site_editor() {
-		$editor_id = self::factory()->user->create( [ 'role' => 'author' ] );
-		$other_id  = self::factory()->user->create( [ 'role' => 'author' ] );
-		add_user_to_blog( $this->media_site_id, $editor_id, 'editor' );
+		$dual_editor_id         = self::factory()->user->create( [ 'role' => 'editor' ] );
+		$author_media_editor_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		$other_id               = self::factory()->user->create( [ 'role' => 'author' ] );
+		add_user_to_blog( $this->media_site_id, $dual_editor_id, 'editor' );
+		add_user_to_blog( $this->media_site_id, $author_media_editor_id, 'editor' );
 
 		$attachment_id = $this->create_media_attachment( [ 'post_author' => $other_id ] );
 
-		wp_set_current_user( $editor_id );
+		wp_set_current_user( $dual_editor_id );
 
 		$response = $this->prepare_media_attachment_for_js( $attachment_id );
 
+		$this->assertNotEmpty( $response['nonces']['update'] );
 		$this->assertNotEmpty( $response['editLink'] );
 		$this->assertStringContainsString( 'post=' . $attachment_id, $response['editLink'] );
 		$this->assertArrayNotHasKey( 'delete', $response['nonces'] );
+
+		// When the user can edit directly on the media site but has only a limited role on the content site,
+		// editLink follows the combined rule: it is present if and only if cross-site edit_post also passes.
+		wp_set_current_user( $author_media_editor_id );
+		$this->assertTrue( \Network_Media_Library\current_user_can_edit_on_media_site( $attachment_id ) );
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			$can_edit_cross_site = current_user_can( 'edit_post', $attachment_id );
+		} finally {
+			restore_current_blog();
+		}
+
+		$author_response = $this->prepare_media_attachment_for_js( $attachment_id );
+		if ( $can_edit_cross_site ) {
+			$this->assertNotEmpty( $author_response['nonces']['update'] );
+			$this->assertStringContainsString( 'post=' . $attachment_id, $author_response['editLink'] );
+		} else {
+			$this->assertFalse( $author_response['nonces']['update'] );
+			$this->assertArrayNotHasKey( 'editLink', $author_response );
+		}
+		$this->assertArrayNotHasKey( 'delete', $author_response['nonces'] );
+	}
+
+	/**
+	 * Filtering get_edit_post_link strips inaccessible media-site attachment edit URLs without touching local posts.
+	 */
+	public function test_get_edit_post_link_filters_media_site_attachments_only() {
+		$subsite_editor = self::factory()->user->create( [ 'role' => 'editor' ] );
+		$media_author   = self::factory()->user->create( [ 'role' => 'editor' ] );
+		$media_editor   = self::factory()->user->create( [ 'role' => 'editor' ] );
+		$super_admin    = self::factory()->user->create( [ 'role' => 'administrator' ] );
+		add_user_to_blog( $this->media_site_id, $media_author, 'author' );
+		add_user_to_blog( $this->media_site_id, $media_editor, 'editor' );
+		grant_super_admin( $super_admin );
+
+		$local_post_id       = self::factory()->post->create( [ 'post_title' => 'Local Post' ] );
+		$local_attachment_id = self::factory()->attachment->create_object(
+			[
+				'file'           => 'local.jpg',
+				'post_mime_type' => 'image/jpeg',
+			]
+		);
+		$own_media_id        = $this->create_media_attachment( [ 'post_author' => $media_author ] );
+		$other_media_id      = $this->create_media_attachment( [ 'post_author' => $media_editor ] );
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			$media_post_id = self::factory()->post->create( [ 'post_title' => 'Media Site Post' ] );
+		} finally {
+			restore_current_blog();
+		}
+
+		try {
+			// Local posts and unswitched local attachments keep their local edit links.
+			wp_set_current_user( $subsite_editor );
+			$this->assertStringContainsString( 'post=' . $local_post_id, (string) get_edit_post_link( $local_post_id, 'raw' ) );
+			$this->assertStringContainsString( 'post=' . $local_attachment_id, (string) get_edit_post_link( $local_attachment_id, 'raw' ) );
+
+			switch_to_blog( $this->media_site_id );
+			try {
+				// Non-member content-site editor gets an empty edit link for media-site attachments.
+				$this->assertSame( '', get_edit_post_link( $other_media_id, 'raw' ) );
+				// Post ID 0 does not fall back to global $post.
+				$this->assertSame( 'https://example.org/keep', apply_filters( 'get_edit_post_link', 'https://example.org/keep', 0, 'raw' ) );
+
+				// Media-site author only gets an edit link for their own attachment.
+				wp_set_current_user( $media_author );
+				$this->assertStringContainsString( 'post=' . $own_media_id, (string) get_edit_post_link( $own_media_id, 'raw' ) );
+				$this->assertSame( '', get_edit_post_link( $other_media_id, 'raw' ) );
+
+				// Dual editor gets edit links for attachments and regular media-site posts.
+				wp_set_current_user( $media_editor );
+				$this->assertStringContainsString( 'post=' . $own_media_id, (string) get_edit_post_link( $own_media_id, 'raw' ) );
+				$this->assertStringContainsString( 'post=' . $media_post_id, (string) get_edit_post_link( $media_post_id, 'raw' ) );
+
+				// Super admin keeps edit links without direct media-site membership.
+				wp_set_current_user( $super_admin );
+				$this->assertStringContainsString( 'post=' . $other_media_id, (string) get_edit_post_link( $other_media_id, 'raw' ) );
+			} finally {
+				restore_current_blog();
+			}
+
+			// Media-site requests remain untouched.
+			wp_set_current_user( $subsite_editor );
+			$local_link = $this->as_media_site_request(
+				static function () use ( $local_attachment_id ) {
+					return get_edit_post_link( $local_attachment_id, 'raw' );
+				}
+			);
+			$this->assertStringContainsString( 'post=' . $local_attachment_id, (string) $local_link );
+		} finally {
+			revoke_super_admin( $super_admin );
+		}
+	}
+
+	/**
+	 * Non-media sites enqueue CSS/JS fixes for empty modal edit links and list-mode title links; the media site does not.
+	 */
+	public function test_media_modal_and_upload_screen_hide_empty_edit_links() {
+		$previous_enqueued = $GLOBALS['wp_actions']['wp_enqueue_media'] ?? null;
+		unset( $GLOBALS['wp_actions']['wp_enqueue_media'] );
+
+		$previous_style_data  = wp_styles()->get_data( 'media-views', 'after' );
+		$previous_script_data = wp_scripts()->get_data( 'media-views', 'after' );
+		wp_styles()->add_data( 'media-views', 'after', [] );
+		wp_scripts()->add_data( 'media-views', 'after', [] );
+
+		try {
+			// On the media site itself, nothing is added or printed.
+			$media_outputs = $this->as_media_site_request(
+				static function () {
+					do_action( 'wp_enqueue_media' );
+
+					ob_start();
+					do_action( 'admin_head-upload.php' ); // phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core admin screen hook.
+					$head = ob_get_clean();
+
+					ob_start();
+					do_action( 'admin_footer-upload.php' ); // phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core admin screen hook.
+					$footer = ob_get_clean();
+
+					return [
+						'styles'  => wp_styles()->get_data( 'media-views', 'after' ),
+						'scripts' => wp_scripts()->get_data( 'media-views', 'after' ),
+						'head'    => $head,
+						'footer'  => $footer,
+					];
+				}
+			);
+
+			$this->assertSame( [], $media_outputs['styles'] );
+			$this->assertSame( [], $media_outputs['scripts'] );
+			$this->assertSame( '', $media_outputs['head'] );
+			$this->assertSame( '', $media_outputs['footer'] );
+
+			// On a non-media site, wp_enqueue_media registers inline CSS and JS for modal anchors.
+			unset( $GLOBALS['wp_actions']['wp_enqueue_media'] );
+			wp_enqueue_media();
+
+			$styles  = implode( "\n", (array) wp_styles()->get_data( 'media-views', 'after' ) );
+			$scripts = implode( "\n", (array) wp_scripts()->get_data( 'media-views', 'after' ) );
+
+			$this->assertStringContainsString( '.attachment-details .actions a[href=""]', $styles );
+			$this->assertStringContainsString( '.links-separator', $styles );
+			$this->assertStringContainsString( 'Attachment.Details', $scripts );
+			$this->assertStringContainsString( 'edit-image', $scripts );
+			$this->assertStringContainsString( 'a.edit-attachment', $scripts );
+
+			// Duplicate wp_enqueue_media hook invocations do not duplicate inline CSS/JS blocks.
+			$style_count_before  = count( (array) wp_styles()->get_data( 'media-views', 'after' ) );
+			$script_count_before = count( (array) wp_scripts()->get_data( 'media-views', 'after' ) );
+			do_action( 'wp_enqueue_media' );
+			$this->assertCount( $style_count_before, (array) wp_styles()->get_data( 'media-views', 'after' ) );
+			$this->assertCount( $script_count_before, (array) wp_scripts()->get_data( 'media-views', 'after' ) );
+
+			// On upload.php, empty title anchors are neutralized for both CSS and keyboard focus.
+			ob_start();
+			do_action( 'admin_head-upload.php' ); // phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core admin screen hook.
+			$upload_head = ob_get_clean();
+
+			ob_start();
+			do_action( 'admin_footer-upload.php' ); // phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core admin screen hook.
+			$upload_footer = ob_get_clean();
+
+			$this->assertStringContainsString( 'pointer-events: none', $upload_head );
+			$this->assertStringContainsString( 'removeAttribute', $upload_footer );
+		} finally {
+			wp_styles()->add_data( 'media-views', 'after', $previous_style_data );
+			wp_scripts()->add_data( 'media-views', 'after', $previous_script_data );
+			if ( null === $previous_enqueued ) {
+				unset( $GLOBALS['wp_actions']['wp_enqueue_media'] );
+			} else {
+				// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the wp_enqueue_media action count after testing.
+				$GLOBALS['wp_actions']['wp_enqueue_media'] = $previous_enqueued;
+			}
+		}
 	}
 
 	/**
@@ -303,6 +505,170 @@ class Test_Admin extends Multisite_Test_Case {
 
 		$this->assertSame( [], $second );
 		$this->assertSame( $queries_before, $wpdb->num_queries );
+	}
+
+	/**
+	 * Media-site metadata caches use salted fixed keys and only invalidate on relevant attachment changes.
+	 */
+	public function test_media_library_cache_uses_salted_key_and_ignores_unrelated_writes() {
+		global $wpdb;
+
+		$attachment_id = $this->create_media_attachment(
+			[
+				'file'           => 'video-2024-04.mp4',
+				'post_mime_type' => 'video/mp4',
+				'post_date'      => '2024-04-12 09:00:00',
+			]
+		);
+
+		$state = $this->save_query_globals();
+		set_current_screen( 'upload' );
+
+		try {
+			$months = apply_filters( 'media_library_months_with_files', null );
+			$this->assertCount( 1, $months );
+			$this->assertSame( 4, (int) $months[0]->month );
+
+			$mimes = apply_filters( 'pre_get_available_post_mime_types', null, 'attachment' );
+			$this->assertSame( [ 'video/mp4' ], $mimes );
+
+			add_filter( 'media_library_show_video_playlist', '__return_null', 10 );
+			try {
+				$this->assertTrue( apply_filters( 'media_library_show_video_playlist', true ) );
+
+				$initial_salt = null;
+				if ( function_exists( 'wp_cache_get_salted' ) ) {
+					switch_to_blog( $this->media_site_id );
+					try {
+						$raw_entry = wp_cache_get( 'media_library_months_with_files:all', \Network_Media_Library\CACHE_GROUP );
+					} finally {
+						restore_current_blog();
+					}
+
+					$this->assertIsArray( $raw_entry );
+					$this->assertArrayHasKey( 'salt', $raw_entry );
+					$this->assertArrayHasKey( 'data', $raw_entry );
+					$initial_salt = $raw_entry['salt'];
+				}
+
+				// Alt-text edit, title/caption/description edit, and non-attachment post writes must not invalidate the cache.
+				switch_to_blog( $this->media_site_id );
+				try {
+					update_post_meta( $attachment_id, '_wp_attachment_image_alt', 'Accessible alt text' );
+					wp_update_post(
+						[
+							'ID'           => $attachment_id,
+							'post_title'   => 'Updated Video Title',
+							'post_excerpt' => 'Updated caption',
+							'post_content' => 'Updated description',
+						]
+					);
+					self::factory()->post->create( [ 'post_title' => 'Media Site Blog Post' ] );
+				} finally {
+					restore_current_blog();
+				}
+
+				$queries_before = $wpdb->num_queries;
+				$this->assertCount( 1, apply_filters( 'media_library_months_with_files', null ) );
+				$this->assertSame( [ 'video/mp4' ], apply_filters( 'pre_get_available_post_mime_types', null, 'attachment' ) );
+				$this->assertTrue( apply_filters( 'media_library_show_video_playlist', true ) );
+				$this->assertSame( $queries_before, $wpdb->num_queries );
+
+				// Changing post_date invalidates the months cache and overwrites the same salted cache key.
+				switch_to_blog( $this->media_site_id );
+				try {
+					wp_update_post(
+						[
+							'ID'            => $attachment_id,
+							'post_date'     => '2025-10-05 12:00:00',
+							'post_date_gmt' => '2025-10-05 12:00:00',
+						]
+					);
+				} finally {
+					restore_current_blog();
+				}
+
+				$moved_months = apply_filters( 'media_library_months_with_files', null );
+				$this->assertCount( 1, $moved_months );
+				$this->assertSame( 2025, (int) $moved_months[0]->year );
+				$this->assertSame( 10, (int) $moved_months[0]->month );
+
+				if ( function_exists( 'wp_cache_get_salted' ) ) {
+					switch_to_blog( $this->media_site_id );
+					try {
+						$updated_entry = wp_cache_get( 'media_library_months_with_files:all', \Network_Media_Library\CACHE_GROUP );
+					} finally {
+						restore_current_blog();
+					}
+
+					$this->assertIsArray( $updated_entry );
+					$this->assertNotSame( $initial_salt, $updated_entry['salt'] );
+				}
+
+				// Trashing and untrashing invalidates active/trash month scopes.
+				$this->assertCount( 1, apply_filters( 'pre_months_dropdown_query', false, 'attachment' ) );
+
+				switch_to_blog( $this->media_site_id );
+				try {
+					wp_trash_post( $attachment_id );
+				} finally {
+					restore_current_blog();
+				}
+				$this->assertSame( [], apply_filters( 'pre_months_dropdown_query', false, 'attachment' ) );
+
+				$previous_post_status = $_GET['post_status'] ?? null; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Snapshot query arg for trash scope test.
+				$_GET['post_status']  = 'trash';
+				try {
+					$trashed_months = apply_filters( 'pre_months_dropdown_query', false, 'attachment' );
+					$this->assertCount( 1, $trashed_months );
+					$this->assertSame( 2025, (int) $trashed_months[0]->year );
+					$this->assertSame( 10, (int) $trashed_months[0]->month );
+				} finally {
+					if ( null === $previous_post_status ) {
+						unset( $_GET['post_status'] );
+					} else {
+						$_GET['post_status'] = $previous_post_status;
+					}
+				}
+
+				switch_to_blog( $this->media_site_id );
+				try {
+					wp_untrash_post( $attachment_id );
+				} finally {
+					restore_current_blog();
+				}
+				$this->assertCount( 1, apply_filters( 'pre_months_dropdown_query', false, 'attachment' ) );
+
+				// Changing post_mime_type invalidates MIME types and playlist existence caches.
+				switch_to_blog( $this->media_site_id );
+				try {
+					wp_update_post(
+						[
+							'ID'             => $attachment_id,
+							'post_mime_type' => 'audio/mpeg',
+						]
+					);
+				} finally {
+					restore_current_blog();
+				}
+				$this->assertSame( [ 'audio/mpeg' ], apply_filters( 'pre_get_available_post_mime_types', null, 'attachment' ) );
+				$this->assertFalse( apply_filters( 'media_library_show_video_playlist', true ) );
+
+				// Deleting the attachment invalidates the cache after the row is removed.
+				switch_to_blog( $this->media_site_id );
+				try {
+					wp_delete_attachment( $attachment_id, true );
+				} finally {
+					restore_current_blog();
+				}
+				$this->assertSame( [], apply_filters( 'media_library_months_with_files', null ) );
+				$this->assertSame( [], apply_filters( 'pre_get_available_post_mime_types', null, 'attachment' ) );
+			} finally {
+				remove_filter( 'media_library_show_video_playlist', '__return_null', 10 );
+			}
+		} finally {
+			$this->restore_query_globals( $state );
+		}
 	}
 
 	/**
@@ -743,6 +1109,47 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Switching to a non-media site during a media-site request still reads the media site's image-size options.
+	 */
+	public function test_image_size_options_sync_when_switching_to_content_site_from_media_site() {
+		// Inside as_media_site_request(), content_site_id acts as the media site and media_site_id acts as a subsite.
+		update_option( 'thumbnail_size_w', 275 );
+		delete_option( 'medium_crop' );
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			update_option( 'thumbnail_size_w', 111 );
+			update_option( 'medium_crop', '1' );
+		} finally {
+			restore_current_blog();
+		}
+
+		$subsite_id = $this->media_site_id;
+		$result     = $this->as_media_site_request(
+			static function () use ( $subsite_id ) {
+				$origin_width = (int) get_option( 'thumbnail_size_w' );
+
+				switch_to_blog( $subsite_id );
+				try {
+					return [
+						'origin_width' => $origin_width,
+						'sub_width'    => (int) get_option( 'thumbnail_size_w' ),
+						'sub_crop'     => get_option( 'medium_crop' ),
+						'sub_default'  => get_option( 'medium_crop', 'fallback' ),
+					];
+				} finally {
+					restore_current_blog();
+				}
+			}
+		);
+
+		$this->assertSame( 275, $result['origin_width'] );
+		$this->assertSame( 275, $result['sub_width'] );
+		$this->assertFalse( $result['sub_crop'] );
+		$this->assertSame( 'fallback', $result['sub_default'] );
+	}
+
+	/**
 	 * Media list mode queries and caches attachments on the media site without leaking posts_pre_query or polluting local cache.
 	 */
 	public function test_media_list_query_loads_media_site_attachments_and_caches_correctly() {
@@ -847,6 +1254,285 @@ class Test_Admin extends Multisite_Test_Case {
 		} finally {
 			$this->restore_query_globals( $state );
 		}
+	}
+
+	/**
+	 * Priority-10 parse_request callbacks see the local content site and can still steer post_type before switching.
+	 */
+	public function test_media_list_parse_request_runs_after_default_priority_callbacks() {
+		require_once ABSPATH . 'wp-admin/includes/post.php';
+
+		$state = $this->save_query_globals();
+		set_current_screen( 'upload' );
+
+		$seen_blog_id  = null;
+		$seen_switched = null;
+		$observer      = static function () use ( &$seen_blog_id, &$seen_switched ) {
+			$seen_blog_id  = get_current_blog_id();
+			$seen_switched = ms_is_switched();
+		};
+
+		add_action( 'parse_request', $observer, 10 );
+		try {
+			wp_edit_attachments_query( [] );
+		} finally {
+			remove_action( 'parse_request', $observer, 10 );
+		}
+
+		$this->assertSame( $this->content_site_id, $seen_blog_id );
+		$this->assertFalse( $seen_switched );
+		$this->assertFalse( ms_is_switched() );
+
+		// A priority-10 callback changing post_type away from attachment prevents the media-site switch.
+		$rewrite_post_type = static function ( $wp ) {
+			if ( $wp instanceof \WP ) {
+				$wp->query_vars['post_type'] = 'post';
+			}
+		};
+
+		add_action( 'parse_request', $rewrite_post_type, 10 );
+		try {
+			$custom_wp             = new \WP();
+			$custom_wp->query_vars = [ 'post_type' => 'attachment' ];
+			do_action( 'parse_request', $custom_wp );
+
+			$this->assertFalse( ms_is_switched() );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+		} finally {
+			remove_action( 'parse_request', $rewrite_post_type, 10 );
+			$this->restore_query_globals( $state );
+		}
+	}
+
+	/**
+	 * The list-mode parent column is replaced with a read-only column showing no Attach, Detach, or edit links.
+	 */
+	public function test_media_list_replaces_parent_column_without_attach_detach_links() {
+		$columns = [
+			'cb'     => '<input type="checkbox" />',
+			'title'  => 'File',
+			'author' => 'Author',
+			'parent' => 'Uploaded to',
+			'date'   => 'Date',
+		];
+
+		$filtered = apply_filters( 'manage_upload_columns', $columns );
+		$this->assertSame( [ 'cb', 'title', 'author', 'network_media_parent', 'date' ], array_keys( $filtered ) );
+		$this->assertSame( 'Uploaded to', $filtered['network_media_parent'] );
+
+		// Columns without `parent` (such as detached view) are preserved untouched.
+		$detached_columns = [
+			'cb'    => '<input type="checkbox" />',
+			'title' => 'File',
+			'date'  => 'Date',
+		];
+		$this->assertSame( $detached_columns, apply_filters( 'manage_upload_columns', $detached_columns ) );
+
+		// Sortable `parent` column mirrors the custom key on non-media sites.
+		$sortable          = [
+			'title'  => [ 'title', false ],
+			'parent' => [ 'parent', false ],
+			'date'   => [ 'date', true ],
+		];
+		$filtered_sortable = apply_filters( 'manage_upload_sortable_columns', $sortable );
+		$this->assertArrayNotHasKey( 'parent', $filtered_sortable );
+		$this->assertSame( [ 'parent', false ], $filtered_sortable['network_media_parent'] );
+
+		// Media site keeps the core `parent` column and sortable entry untouched.
+		$media_columns = $this->as_media_site_request(
+			static function () use ( $columns, $sortable ) {
+				return [
+					'columns'  => apply_filters( 'manage_upload_columns', $columns ),
+					'sortable' => apply_filters( 'manage_upload_sortable_columns', $sortable ),
+				];
+			}
+		);
+		$this->assertSame( $columns, $media_columns['columns'] );
+		$this->assertSame( $sortable, $media_columns['sortable'] );
+
+		$subsite_editor   = self::factory()->user->create( [ 'role' => 'editor' ] );
+		$media_subscriber = self::factory()->user->create( [ 'role' => 'editor' ] );
+		$media_editor     = self::factory()->user->create( [ 'role' => 'editor' ] );
+		add_user_to_blog( $this->media_site_id, $media_subscriber, 'subscriber' );
+		add_user_to_blog( $this->media_site_id, $media_editor, 'editor' );
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			$public_parent_id  = self::factory()->post->create(
+				[
+					'post_title'  => 'News & Events',
+					'post_status' => 'publish',
+				]
+			);
+			$private_parent_id = self::factory()->post->create(
+				[
+					'post_title'  => 'Secret Media Post',
+					'post_status' => 'private',
+				]
+			);
+		} finally {
+			restore_current_blog();
+		}
+
+		$attached_public_id  = $this->create_media_attachment( [ 'post_parent' => $public_parent_id ] );
+		$attached_private_id = $this->create_media_attachment( [ 'post_parent' => $private_parent_id ] );
+		$unattached_id       = $this->create_media_attachment( [ 'post_parent' => 0 ] );
+
+		$render_column = static function ( $attachment_id ) {
+			ob_start();
+			do_action( 'manage_media_custom_column', 'network_media_parent', $attachment_id );
+			return ob_get_clean();
+		};
+
+		// Media-site editor sees the escaped parent title (not double-escaped) with no links.
+		wp_set_current_user( $media_editor );
+		$public_html = $render_column( $attached_public_id );
+		$this->assertSame( '<strong>News &amp; Events</strong>', $public_html );
+		$this->assertStringNotContainsString( '<a ', $public_html );
+		$this->assertStringNotContainsString( 'parent_post_id', $public_html );
+		$this->assertStringNotContainsString( 'Detach', $public_html );
+
+		// Media-site subscriber cannot see a private parent's title.
+		wp_set_current_user( $media_subscriber );
+		$private_html = $render_column( $attached_private_id );
+		$this->assertStringContainsString( '(Private post)', $private_html );
+		$this->assertStringNotContainsString( 'Secret Media Post', $private_html );
+		$this->assertStringNotContainsString( '<a ', $private_html );
+
+		// Non-member subsite editor gets no private leakage and no Attach/Detach links.
+		wp_set_current_user( $subsite_editor );
+		$non_member_html = $render_column( $attached_public_id );
+		$this->assertStringContainsString( '(Private post)', $non_member_html );
+		$this->assertStringNotContainsString( '<a ', $non_member_html );
+
+		$unattached_html = $render_column( $unattached_id );
+		$this->assertSame( '(Unattached)', $unattached_html );
+		$this->assertStringNotContainsString( 'findPosts', $unattached_html );
+		$this->assertStringNotContainsString( 'Attach', $unattached_html );
+		$this->assertSame( '(Unattached)', $render_column( 0 ) );
+	}
+
+	/**
+	 * Crafted upload.php requests carrying local-site bulk, delete, attach, or detach parameters fail with 403 on non-media sites.
+	 */
+	public function test_upload_screen_blocks_unsafe_actions_on_non_media_sites() {
+		$local_page_id       = self::factory()->post->create(
+			[
+				'post_type'   => 'page',
+				'post_status' => 'publish',
+				'post_title'  => 'Protected Local Page',
+			]
+		);
+		$local_trashed_media = self::factory()->attachment->create_object(
+			[
+				'file'           => 'local-trashed.jpg',
+				'post_mime_type' => 'image/jpeg',
+				'post_status'    => 'trash',
+			]
+		);
+
+		$previous_request = $_REQUEST; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Snapshot and restore request state in test.
+		$die_status       = null;
+		$die_handler      = static function () use ( &$die_status ) {
+			return static function ( $message, $title = '', $args = [] ) use ( &$die_status ) {
+				$die_status = $args['response'] ?? 500;
+				throw new \WPDieException( esc_html( (string) $message ) );
+			};
+		};
+
+		$blocked_payloads = [
+			[
+				'action' => 'delete',
+				'media'  => [ $local_trashed_media ],
+			],
+			[ 'action' => 'delete_all' ],
+			[
+				'action' => 'trash',
+				'media'  => [ $local_page_id ],
+			],
+			[
+				'action' => 'untrash',
+				'ids'    => (string) $local_trashed_media,
+			],
+			[
+				'action' => 'attach',
+				'media'  => [ $local_trashed_media ],
+			],
+			[
+				'action' => 'detach',
+				'media'  => [ $local_trashed_media ],
+			],
+			[ 'action2' => 'delete' ],
+			[ 'action2' => 'delete_all' ],
+			[ 'action2' => 'trash' ],
+			[ 'action2' => 'untrash' ],
+			[ 'action2' => 'attach' ],
+			[ 'action2' => 'detach' ],
+			[ 'delete_all' => '' ],
+			[ 'delete_all2' => 'Empty Trash' ],
+			[
+				'found_post_id' => (string) $local_page_id,
+				'media'         => [ $local_trashed_media ],
+			],
+			[
+				'parent_post_id' => (string) $local_page_id,
+				'media'          => [ $local_trashed_media ],
+			],
+			[ 'found_post_id' => '0' ],
+			[ 'parent_post_id' => '0' ],
+		];
+
+		add_filter( 'wp_die_handler', $die_handler );
+		try {
+			foreach ( $blocked_payloads as $payload ) {
+				$_REQUEST   = $payload;
+				$die_status = null;
+				$threw      = false;
+
+				try {
+					do_action( 'load-upload.php' ); // phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core admin load hook.
+				} catch ( \WPDieException $e ) {
+					$threw = true;
+				}
+
+				$this->assertTrue( $threw, 'Expected load-upload.php to block payload: ' . wp_json_encode( $payload ) );
+				$this->assertSame( 403, $die_status, 'Expected HTTP 403 for payload: ' . wp_json_encode( $payload ) );
+			}
+
+			// Benign navigation, filtering, custom actions, and non-string action arrays are allowed.
+			$allowed_payloads = [
+				[],
+				[
+					'action'  => '-1',
+					'action2' => '-1',
+				],
+				[ 'action' => 'custom_plugin_action' ],
+				[ 'action' => [ 'trash' ] ],
+			];
+
+			foreach ( $allowed_payloads as $payload ) {
+				$_REQUEST = $payload;
+				do_action( 'load-upload.php' ); // phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core admin load hook.
+			}
+
+			// Media-site requests are never blocked by this guard.
+			$this->as_media_site_request(
+				static function () use ( $local_page_id ) {
+					$_REQUEST = [
+						'action'         => 'trash',
+						'delete_all'     => '1',
+						'parent_post_id' => (string) $local_page_id,
+					];
+					do_action( 'load-upload.php' ); // phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core admin load hook.
+				}
+			);
+		} finally {
+			remove_filter( 'wp_die_handler', $die_handler );
+			$_REQUEST = $previous_request;
+		}
+
+		$this->assertSame( 'publish', get_post_status( $local_page_id ) );
+		$this->assertSame( 'trash', get_post_status( $local_trashed_media ) );
 	}
 
 	/**
@@ -1084,6 +1770,28 @@ class Test_Admin extends Multisite_Test_Case {
 			]
 		);
 
+		switch_to_blog( $this->media_site_id );
+		try {
+			$parent_post_id = self::factory()->post->create(
+				[
+					'post_title'  => 'Media Parent Post',
+					'post_status' => 'publish',
+				]
+			);
+		} finally {
+			restore_current_blog();
+		}
+
+		$attached_id = $this->create_media_attachment(
+			[
+				'file'           => '2024/06/attached-banner.jpg',
+				'post_mime_type' => 'image/jpeg',
+				'post_title'     => 'Attached Banner',
+				'post_parent'    => $parent_post_id,
+				'post_date'      => '2024-06-16 12:00:00',
+			]
+		);
+
 		$state          = $this->save_query_globals();
 		$previous_mode  = $GLOBALS['mode'] ?? null;
 		$previous_types = $GLOBALS['post_mime_types'] ?? null;
@@ -1104,9 +1812,16 @@ class Test_Admin extends Multisite_Test_Case {
 			$this->assertFalse( ms_is_switched() );
 			$this->assertSame( $this->content_site_id, get_current_blog_id() );
 			$this->assertStringContainsString( 'post-' . $attachment_id, $rows_html );
+			$this->assertStringContainsString( 'post-' . $attached_id, $rows_html );
 			$this->assertStringContainsString( 'Shared Banner', $rows_html );
+			$this->assertStringContainsString( 'Attached Banner', $rows_html );
+			$this->assertStringContainsString( 'column-network_media_parent', $rows_html );
 			$this->assertStringContainsString( 'shared-banner.jpg', $rows_html );
 			$this->assertStringNotContainsString( 'action=delete', $rows_html );
+			$this->assertStringNotContainsString( 'post.php?post=', $rows_html );
+			$this->assertStringNotContainsString( 'findPosts.open', $rows_html );
+			$this->assertStringNotContainsString( 'detach-from-parent', $rows_html );
+			$this->assertStringNotContainsString( 'parent_post_id', $rows_html );
 		} finally {
 			// phpcs:disable WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore list-table globals.
 			$GLOBALS['mode']                  = $previous_mode;

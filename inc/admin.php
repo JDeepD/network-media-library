@@ -214,10 +214,16 @@ function media_list_loop_query( string $action = 'get', $query = null ) {
 /**
  * Switches to the media site for the duration of the `upload.php` list-mode main query.
  *
+ * Hooked late on `parse_request` so earlier callbacks (such as default priority-10 plugin hooks)
+ * still see the local site and can update `$wp->query_vars` before the switch runs.
+ *
  * Keeping the switch active through the entire `WP_Query::get_posts()` call ensures SQL building,
- * split queries, `post-queries` caching (keyed by the media site's `last_changed`), and post/meta
- * cache priming all execute in the media site's context. Restoring happens right after
- * `WP::query_posts()` returns on `pre_handle_404` (with `wp` as a fallback).
+ * split queries, `post-queries` caching (keyed by the media site's `last_changed`), and `WP_Query`'s
+ * own post, term, and postmeta cache priming (`_prime_post_caches()`) execute on the media site.
+ * Restoring happens right after `WP::query_posts()` returns on `pre_handle_404` (with `wp` as a
+ * fallback). Post-query helpers invoked outside `wp()` — `update_post_thumbnail_cache()` and
+ * `update_post_parent_caches()` in `WP_Media_List_Table::prepare_items()`, and
+ * `get_pending_comments_num()` in `WP_Media_List_Table::display_rows()` — still run on the local site.
  *
  * @param WP|null $wp Current WordPress environment instance.
  */
@@ -244,7 +250,7 @@ function switch_for_media_list( $wp = null ) {
 	add_filter( 'pre_handle_404', __NAMESPACE__ . '\restore_after_media_list_query', 0 );
 	add_action( 'wp', __NAMESPACE__ . '\restore_after_media_list_wp', 0 );
 }
-add_action( 'parse_request', __NAMESPACE__ . '\switch_for_media_list', 0 );
+add_action( 'parse_request', __NAMESPACE__ . '\switch_for_media_list', 9999 );
 
 /**
  * Restores the blog context immediately after `WP::query_posts()` finishes for the media list.
@@ -313,9 +319,194 @@ function restore_after_media_list_loop( $query ) {
 }
 
 /**
+ * Returns the dedicated attachment-metadata `last_changed` salt for the current (media) blog.
+ *
+ * Scoped to `CACHE_GROUP` and bumped only when an attachment is added, deleted, or has its
+ * `post_date`, `post_status`, or `post_mime_type` modified, avoiding cache churn on alt-text,
+ * title, caption, description, or non-attachment post edits.
+ *
+ * @return string Last-changed salt string.
+ */
+function get_media_site_cache_last_changed(): string {
+	return (string) wp_cache_get_last_changed( CACHE_GROUP );
+}
+
+/**
+ * Bumps the dedicated attachment-metadata `last_changed` salt when on the media site.
+ *
+ * Appends a monotonic counter if a second bump occurs within the same microsecond so rapid
+ * consecutive updates never reuse an identical salt.
+ *
+ * @return string New salt string, or empty string when not on the media site.
+ */
+function bump_media_site_cache_last_changed(): string {
+	static $counter = 0;
+
+	if ( get_current_blog_id() !== get_site_id() ) {
+		return '';
+	}
+
+	$previous = wp_cache_get( 'last_changed', CACHE_GROUP );
+	if ( false !== $previous ) {
+		$previous = (string) $previous;
+	}
+
+	$time = function_exists( 'wp_cache_set_last_changed' )
+		? (string) wp_cache_set_last_changed( CACHE_GROUP )
+		: microtime();
+
+	if ( false !== $previous && ( $time === $previous || 0 === strpos( $previous, $time . ':' ) ) ) {
+		++$counter;
+		$time .= ':' . $counter;
+		wp_cache_set( 'last_changed', $time, CACHE_GROUP );
+	} elseif ( ! function_exists( 'wp_cache_set_last_changed' ) ) {
+		wp_cache_set( 'last_changed', $time, CACHE_GROUP );
+	}
+
+	return $time;
+}
+
+/**
+ * Tracks attachment IDs currently being deleted on the media site.
+ *
+ * Lets `handle_deleted_attachment()` invalidate reliably after `$wpdb->delete()` completes even
+ * on WordPress versions prior to 5.5 where `deleted_post` did not pass the `$post` object.
+ *
+ * @param string $action  One of `add`, `remove`, or `clear`.
+ * @param int    $post_id Attachment ID for `add` or `remove`.
+ * @return bool True when `remove` found a tracked ID, false otherwise.
+ */
+function deleting_media_attachment_ids( string $action, int $post_id = 0 ): bool {
+	static $ids = [];
+
+	if ( 'add' === $action && $post_id > 0 ) {
+		$ids[ $post_id ] = true;
+		return true;
+	}
+
+	if ( 'remove' === $action && isset( $ids[ $post_id ] ) ) {
+		unset( $ids[ $post_id ] );
+		return true;
+	}
+
+	if ( 'clear' === $action ) {
+		$ids = [];
+	}
+
+	return false;
+}
+
+/**
+ * Invalidates media-site metadata caches when an attachment is added.
+ */
+function handle_added_attachment() {
+	bump_media_site_cache_last_changed();
+}
+add_action( 'add_attachment', __NAMESPACE__ . '\handle_added_attachment' );
+
+/**
+ * Invalidates media-site metadata caches only when attachment date, status, or MIME type changes.
+ *
+ * @param int          $post_id     Attachment ID.
+ * @param WP_Post|null $post_after  Attachment object after the update.
+ * @param WP_Post|null $post_before Attachment object before the update.
+ */
+function handle_updated_attachment( $post_id, $post_after, $post_before ) {
+	if ( get_current_blog_id() !== get_site_id() ) {
+		return;
+	}
+
+	if ( ! ( $post_after instanceof WP_Post ) || ! ( $post_before instanceof WP_Post ) ) {
+		bump_media_site_cache_last_changed();
+		return;
+	}
+
+	if (
+		$post_after->post_date !== $post_before->post_date
+		|| $post_after->post_status !== $post_before->post_status
+		|| $post_after->post_mime_type !== $post_before->post_mime_type
+	) {
+		bump_media_site_cache_last_changed();
+	}
+}
+add_action( 'attachment_updated', __NAMESPACE__ . '\handle_updated_attachment', 10, 3 );
+
+/**
+ * Records an attachment ID before deletion begins on the media site.
+ *
+ * @param int $post_id Attachment ID being deleted.
+ */
+function track_deleting_attachment( $post_id ) {
+	if ( get_current_blog_id() !== get_site_id() ) {
+		return;
+	}
+
+	deleting_media_attachment_ids( 'add', (int) $post_id );
+}
+add_action( 'delete_attachment', __NAMESPACE__ . '\track_deleting_attachment' );
+
+/**
+ * Invalidates media-site metadata caches immediately after an attachment row is deleted.
+ *
+ * @param int          $post_id Deleted post ID.
+ * @param WP_Post|null $post    Deleted post object (available since WordPress 5.5).
+ */
+function handle_deleted_attachment( $post_id, $post = null ) {
+	if ( get_current_blog_id() !== get_site_id() ) {
+		return;
+	}
+
+	$post_id     = (int) $post_id;
+	$was_tracked = deleting_media_attachment_ids( 'remove', $post_id );
+
+	if ( $was_tracked || ( $post instanceof WP_Post && 'attachment' === $post->post_type ) ) {
+		bump_media_site_cache_last_changed();
+	}
+}
+add_action( 'deleted_post', __NAMESPACE__ . '\handle_deleted_attachment', 10, 2 );
+
+/**
+ * Retrieves a salted value from `CACHE_GROUP`, keeping fixed keys on WordPress 6.9+.
+ *
+ * Callers must store non-false, non-null values (e.g. arrays or integers) because `false`
+ * signals a cache miss or salt mismatch.
+ *
+ * @param string $cache_key Base cache key.
+ * @param string $salt      Last-changed salt.
+ * @return mixed Cached data, or false on miss/stale salt.
+ */
+function get_salted_media_cache( string $cache_key, string $salt ) {
+	if ( function_exists( 'wp_cache_get_salted' ) ) {
+		return wp_cache_get_salted( $cache_key, CACHE_GROUP, $salt );
+	}
+
+	$found  = false;
+	$cached = wp_cache_get( $cache_key . ':' . str_replace( ' ', ':', $salt ), CACHE_GROUP, false, $found );
+
+	return $found ? $cached : false;
+}
+
+/**
+ * Stores a salted value in `CACHE_GROUP`, overwriting the fixed key on WordPress 6.9+.
+ *
+ * @param string $cache_key Base cache key.
+ * @param mixed  $data      Non-false, non-null data to cache.
+ * @param string $salt      Last-changed salt.
+ * @return bool True on success, false on failure.
+ */
+function set_salted_media_cache( string $cache_key, $data, string $salt ): bool {
+	if ( function_exists( 'wp_cache_set_salted' ) ) {
+		return (bool) wp_cache_set_salted( $cache_key, $data, CACHE_GROUP, $salt );
+	}
+
+	return (bool) wp_cache_set( $cache_key . ':' . str_replace( ' ', ':', $salt ), $data, CACHE_GROUP );
+}
+
+/**
  * Filters available attachment MIME types in `upload.php` list mode on non-media sites.
  *
- * Cached against the media site's `posts` `last_changed` value.
+ * Cached with a fixed salted key (on WordPress 6.9+) against the dedicated media-site
+ * attachment `last_changed` salt.
  *
  * @param string[]|null $mime_types Precomputed MIME types, or null to query core's default.
  * @param string        $type       Post type name.
@@ -327,15 +518,13 @@ function filter_pre_get_available_post_mime_types( $mime_types, $type ) {
 	}
 
 	$fetch = static function () {
-		$last_changed = str_replace( ' ', ':', wp_cache_get_last_changed( 'posts' ) );
-		$cache_key    = 'media_library_available_mime_types:' . $last_changed;
-		$found        = false;
-		$cached       = wp_cache_get( $cache_key, CACHE_GROUP, false, $found );
+		$salt   = get_media_site_cache_last_changed();
+		$cached = get_salted_media_cache( 'media_library_available_mime_types', $salt );
 
-		if ( ! $found || ! is_array( $cached ) ) {
+		if ( ! is_array( $cached ) ) {
 			global $wpdb;
 
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches get_available_post_mime_types(); cached per media-site posts last_changed.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Matches get_available_post_mime_types(); cached via set_salted_media_cache().
 			$cached = (array) $wpdb->get_col(
 				$wpdb->prepare(
 					"SELECT DISTINCT post_mime_type FROM {$wpdb->posts} WHERE post_type = %s AND post_mime_type != ''",
@@ -343,7 +532,7 @@ function filter_pre_get_available_post_mime_types( $mime_types, $type ) {
 				)
 			);
 
-			wp_cache_set( $cache_key, $cached, CACHE_GROUP );
+			set_salted_media_cache( 'media_library_available_mime_types', $cached, $salt );
 		}
 
 		return $cached;
@@ -375,6 +564,157 @@ function filter_pre_months_dropdown_query( $months, $post_type ) {
 	return get_media_site_attachment_months( $scope );
 }
 add_filter( 'pre_months_dropdown_query', __NAMESPACE__ . '\filter_pre_months_dropdown_query', 999, 2 );
+
+/**
+ * Blocks crafted `upload.php` requests that would run destructive or attach/detach actions locally.
+ *
+ * WordPress processes bulk actions, `delete_all`/`delete_all2`, and attach/detach parameters in
+ * `upload.php` before `prepare_items()` in the unswitched local-site context.
+ */
+function block_unsafe_upload_actions() {
+	if ( is_media_site() ) {
+		return;
+	}
+
+	$blocked       = false;
+	$blocked_flags = [
+		'delete_all',
+		'delete_all2',
+		'found_post_id',
+		'parent_post_id',
+	];
+
+	foreach ( $blocked_flags as $flag ) {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Blocking disallowed actions before upload.php processes them.
+		if ( isset( $_REQUEST[ $flag ] ) ) {
+			$blocked = true;
+			break;
+		}
+	}
+
+	if ( ! $blocked ) {
+		$blocked_actions = [ 'delete', 'delete_all', 'trash', 'untrash', 'attach', 'detach' ];
+
+		foreach ( [ 'action', 'action2' ] as $param ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Blocking disallowed actions before upload.php processes them.
+			if ( ! isset( $_REQUEST[ $param ] ) || ! is_string( $_REQUEST[ $param ] ) ) {
+				continue;
+			}
+
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Exact match against known core action strings after unslashing.
+			$action = wp_unslash( $_REQUEST[ $param ] );
+
+			if ( in_array( $action, $blocked_actions, true ) ) {
+				$blocked = true;
+				break;
+			}
+		}
+	}
+
+	if ( $blocked ) {
+		wp_die(
+			esc_html__( 'Media files cannot be deleted, trashed, restored, attached, or detached from this site. Manage them on the network media library site instead.', 'network-media-library' ),
+			esc_html__( 'Action not allowed', 'network-media-library' ),
+			[ 'response' => 403 ]
+		);
+	}
+}
+add_action( 'load-upload.php', __NAMESPACE__ . '\block_unsafe_upload_actions', 0 );
+
+/**
+ * Replaces the core `parent` column with a read-only column on non-media sites' `upload.php`.
+ *
+ * Core's `WP_Media_List_Table::column_parent()` renders unfiltered Attach/Detach links targeting
+ * the local site's `upload.php`.
+ *
+ * @param array $columns Media list table columns keyed by column slug.
+ * @return array Filtered columns.
+ */
+function filter_media_list_columns( array $columns ): array {
+	if ( is_media_site() || ! array_key_exists( 'parent', $columns ) ) {
+		return $columns;
+	}
+
+	$replaced = [];
+	foreach ( $columns as $key => $label ) {
+		if ( 'parent' === $key ) {
+			$replaced['network_media_parent'] = $label;
+		} else {
+			$replaced[ $key ] = $label;
+		}
+	}
+
+	return $replaced;
+}
+add_filter( 'manage_upload_columns', __NAMESPACE__ . '\filter_media_list_columns', 20 );
+
+/**
+ * Mirrors the sortable `parent` column slug to `network_media_parent` on non-media sites.
+ *
+ * @param array $columns Sortable columns keyed by column slug.
+ * @return array Filtered sortable columns.
+ */
+function filter_media_list_sortable_columns( array $columns ): array {
+	if ( is_media_site() || ! array_key_exists( 'parent', $columns ) ) {
+		return $columns;
+	}
+
+	$replaced = [];
+	foreach ( $columns as $key => $value ) {
+		if ( 'parent' === $key ) {
+			$replaced['network_media_parent'] = $value;
+		} else {
+			$replaced[ $key ] = $value;
+		}
+	}
+
+	return $replaced;
+}
+add_filter( 'manage_upload_sortable_columns', __NAMESPACE__ . '\filter_media_list_sortable_columns', 20 );
+
+/**
+ * Renders the read-only `network_media_parent` column without Attach, Detach, or edit links.
+ *
+ * @param string $column_name Custom column slug.
+ * @param int    $post_id     Attachment post ID on the media site.
+ */
+function render_media_list_parent_column( $column_name, $post_id ) {
+	if ( 'network_media_parent' !== $column_name || is_media_site() ) {
+		return;
+	}
+
+	$attachment_id = (int) $post_id;
+	if ( $attachment_id <= 0 ) {
+		esc_html_e( '(Unattached)', 'network-media-library' );
+		return;
+	}
+
+	$render = static function () use ( $attachment_id ) {
+		$post   = get_post( $attachment_id );
+		$parent = ( $post && $post->post_parent > 0 ) ? get_post( $post->post_parent ) : null;
+
+		if ( $parent ) {
+			$parent_type = get_post_type_object( $parent->post_type );
+
+			if ( $parent_type && current_user_can( 'read_post', $parent->ID ) ) {
+				$title = '' !== $parent->post_title ? $parent->post_title : __( '(no title)', 'network-media-library' );
+				printf( '<strong>%s</strong>', esc_html( $title ) );
+			} else {
+				esc_html_e( '(Private post)', 'network-media-library' );
+			}
+		} else {
+			esc_html_e( '(Unattached)', 'network-media-library' );
+		}
+	};
+
+	if ( get_current_blog_id() === get_site_id() ) {
+		$render();
+		return;
+	}
+
+	with_media_site( $render );
+}
+add_action( 'manage_media_custom_column', __NAMESPACE__ . '\render_media_list_parent_column', 10, 2 );
 
 /**
  * Removes delete, trash, and attach bulk actions on non-media sites' `upload.php` list screen.
@@ -410,13 +750,168 @@ function filter_media_row_actions( array $actions, WP_Post $post ): array {
 
 	unset( $actions['delete'], $actions['trash'], $actions['untrash'], $actions['attach'] );
 
-	if ( isset( $actions['edit'] ) && ! current_user_can_edit_on_media_site( (int) $post->ID ) ) {
+	if ( isset( $actions['edit'] ) && ( ! is_string( $actions['edit'] ) || false !== strpos( $actions['edit'], 'href=""' ) || ! current_user_can_edit_on_media_site( (int) $post->ID ) ) ) {
 		unset( $actions['edit'] );
 	}
 
 	return $actions;
 }
 add_filter( 'media_row_actions', __NAMESPACE__ . '\filter_media_row_actions', 10, 2 );
+
+/**
+ * Suppresses edit post links for media-site attachments during non-media-site requests when the
+ * user cannot edit directly on the media site.
+ *
+ * Covers `wp_prepare_attachment_for_js()` (`editLink`), `WP_Media_List_Table::column_title()`,
+ * `WP_Media_List_Table::_get_row_actions()`, and any other switched `get_edit_post_link()` calls
+ * while leaving unswitched local posts/attachments and media-site requests untouched.
+ *
+ * @param string|null $link    The edit link.
+ * @param int         $post_id Post ID.
+ * @param string      $context Link context (`display` or `raw`).
+ * @return string|null Filtered edit link, or empty string when inaccessible.
+ */
+function filter_get_edit_post_link( $link, $post_id, $context = 'display' ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Preserve the filter callback signature.
+	if ( ! $link || is_media_site() || get_current_blog_id() !== get_site_id() ) {
+		return $link;
+	}
+
+	$post_id = (int) $post_id;
+	if ( $post_id <= 0 ) {
+		return $link;
+	}
+
+	$post = get_post( $post_id );
+
+	if ( ! $post || 'attachment' !== $post->post_type ) {
+		return $link;
+	}
+
+	if ( ! current_user_can_edit_on_media_site( (int) $post->ID ) ) {
+		return '';
+	}
+
+	return $link;
+}
+add_filter( 'get_edit_post_link', __NAMESPACE__ . '\filter_get_edit_post_link', 10, 3 );
+
+/**
+ * Enqueues inline CSS and JS on non-media sites to hide or normalize empty modal edit anchors.
+ *
+ * Core's `tmpl-attachment-details-two-column` gates "Edit more details" on `data.can.save`
+ * (rendering `<a href="">` when `editLink` is unset), and `tmpl-attachment-details` renders
+ * `<a class="edit-attachment" href="&image-editor" target="_blank">`. The JS hook removes
+ * empty "Edit more details" anchors plus their adjacent separator, removes sidebar "Edit Image"
+ * links in frames without an inline `edit-image` state, and rewrites `href` to `#` (dropping
+ * `target`) when inline modal image editing is available.
+ */
+function enqueue_media_modal_edit_link_fixes() {
+	if ( is_media_site() ) {
+		return;
+	}
+
+	$css = '.attachment-details .actions a[href=""]:not(.view-attachment):not([download]),'
+		. '.attachment-details .actions .links-separator:has(+ a[href=""]:not(.view-attachment):not([download]))'
+		. '{display:none;}';
+
+	$existing_styles = wp_styles()->get_data( 'media-views', 'after' );
+	if ( ! is_array( $existing_styles ) || ! in_array( $css, $existing_styles, true ) ) {
+		wp_add_inline_style( 'media-views', $css );
+	}
+
+	$js = <<<'JS'
+( function( wp ) {
+	if ( ! wp || ! wp.media || ! wp.media.view || ! wp.media.view.Attachment || ! wp.media.view.Attachment.Details ) {
+		return;
+	}
+	var Details = wp.media.view.Attachment.Details;
+	var originalRender = Details.prototype.render;
+	if ( originalRender && originalRender._nmlPatched ) {
+		return;
+	}
+	var patchedRender = function() {
+		var result = originalRender.apply( this, arguments );
+		var editLink = this.model && this.model.get ? this.model.get( 'editLink' ) : '';
+		if ( ! editLink ) {
+			this.$( '.actions a[href=""]:not(.view-attachment):not([download])' ).each( function() {
+				var prev = this.previousElementSibling;
+				if ( prev && prev.classList && prev.classList.contains( 'links-separator' ) && prev.parentNode ) {
+					prev.parentNode.removeChild( prev );
+				}
+				if ( this.parentNode ) {
+					this.parentNode.removeChild( this );
+				}
+			} );
+			this.$( '.actions' ).each( function() {
+				var first = this.firstElementChild;
+				if ( first && first.classList && first.classList.contains( 'links-separator' ) && first.parentNode ) {
+					first.parentNode.removeChild( first );
+				}
+			} );
+			var canEditInline = !! ( window.imageEdit && this.controller && this.controller.states && this.controller.states.get( 'edit-image' ) );
+			this.$( 'a.edit-attachment' ).each( function() {
+				if ( canEditInline ) {
+					this.setAttribute( 'href', '#' );
+					this.removeAttribute( 'target' );
+				} else if ( this.parentNode ) {
+					this.parentNode.removeChild( this );
+				}
+			} );
+		}
+		return result;
+	};
+	patchedRender._nmlPatched = true;
+	Details.prototype.render = patchedRender;
+} )( window.wp );
+JS;
+
+	$existing_scripts = wp_scripts()->get_data( 'media-views', 'after' );
+	if ( ! is_array( $existing_scripts ) || ! in_array( $js, $existing_scripts, true ) ) {
+		wp_add_inline_script( 'media-views', $js, 'after' );
+	}
+}
+add_action( 'wp_enqueue_media', __NAMESPACE__ . '\enqueue_media_modal_edit_link_fixes' );
+
+/**
+ * Removes link styling and pointer events on empty list-mode title anchors on non-media sites.
+ */
+function render_upload_screen_empty_edit_link_style() {
+	if ( is_media_site() ) {
+		return;
+	}
+	?>
+	<style>
+	.wp-list-table.media .column-title strong > a[href=""],
+	.wp-list-table.media .column-title strong > a:not([href]) {
+		color: inherit;
+		cursor: default;
+		pointer-events: none;
+		text-decoration: none;
+	}
+	</style>
+	<?php
+}
+add_action( 'admin_head-upload.php', __NAMESPACE__ . '\render_upload_screen_empty_edit_link_style' );
+
+/**
+ * Strips empty `href` attributes from list-mode title anchors so keyboard users skip dead links.
+ */
+function neutralize_upload_screen_empty_edit_links() {
+	if ( is_media_site() ) {
+		return;
+	}
+	?>
+	<script>
+	( function() {
+		var links = document.querySelectorAll( '.wp-list-table.media .column-title strong > a[href=""]' );
+		for ( var i = 0; i < links.length; i++ ) {
+			links[ i ].removeAttribute( 'href' );
+		}
+	} )();
+	</script>
+	<?php
+}
+add_action( 'admin_footer-upload.php', __NAMESPACE__ . '\neutralize_upload_screen_empty_edit_links' );
 
 /**
  * Returns whether the current user can edit an attachment directly in the media site's admin.
@@ -509,16 +1004,15 @@ function get_media_site_attachment_months( string $scope = 'all' ): array {
 	}
 
 	$fetch = static function () use ( $scope ) {
-		$last_changed = str_replace( ' ', ':', wp_cache_get_last_changed( 'posts' ) );
-		$cache_key    = 'media_library_months_with_files:' . $scope . ':' . $last_changed;
-		$found        = false;
-		$cached       = wp_cache_get( $cache_key, CACHE_GROUP, false, $found );
+		$salt      = get_media_site_cache_last_changed();
+		$cache_key = 'media_library_months_with_files:' . $scope;
+		$cached    = get_salted_media_cache( $cache_key, $salt );
 
-		if ( ! $found || ! is_array( $cached ) ) {
+		if ( ! is_array( $cached ) ) {
 			global $wpdb;
 
 			if ( 'active' === $scope ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches WP_List_Table::months_dropdown(); cached per media-site posts last_changed.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Matches WP_List_Table::months_dropdown(); cached via set_salted_media_cache().
 				$rows = $wpdb->get_results(
 					$wpdb->prepare(
 						"SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month
@@ -531,7 +1025,7 @@ function get_media_site_attachment_months( string $scope = 'all' ): array {
 					)
 				);
 			} elseif ( 'trash' === $scope ) {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches WP_List_Table::months_dropdown() trash view; cached per media-site posts last_changed.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Matches WP_List_Table::months_dropdown() trash view; cached via set_salted_media_cache().
 				$rows = $wpdb->get_results(
 					$wpdb->prepare(
 						"SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month
@@ -543,7 +1037,7 @@ function get_media_site_attachment_months( string $scope = 'all' ): array {
 					)
 				);
 			} else {
-				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches wp_enqueue_media() month lookup; cached per media-site posts last_changed.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Matches wp_enqueue_media() month lookup; cached via set_salted_media_cache().
 				$rows = $wpdb->get_results(
 					$wpdb->prepare(
 						"SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month
@@ -563,7 +1057,7 @@ function get_media_site_attachment_months( string $scope = 'all' ): array {
 				];
 			}
 
-			wp_cache_set( $cache_key, $cached, CACHE_GROUP );
+			set_salted_media_cache( $cache_key, $cached, $salt );
 		}
 
 		$months = [];
@@ -589,15 +1083,14 @@ function get_media_site_attachment_months( string $scope = 'all' ): array {
  */
 function media_site_has_attachment_mime_prefix( string $mime_prefix ): bool {
 	$fetch = static function () use ( $mime_prefix ) {
-		$last_changed = str_replace( ' ', ':', wp_cache_get_last_changed( 'posts' ) );
-		$cache_key    = 'media_library_has_' . $mime_prefix . ':' . $last_changed;
-		$found        = false;
-		$cached       = wp_cache_get( $cache_key, CACHE_GROUP, false, $found );
+		$salt      = get_media_site_cache_last_changed();
+		$cache_key = 'media_library_has_' . $mime_prefix;
+		$cached    = get_salted_media_cache( $cache_key, $salt );
 
-		if ( ! $found || ! is_int( $cached ) ) {
+		if ( ! is_int( $cached ) ) {
 			global $wpdb;
 
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches wp_enqueue_media() playlist existence query; cached per media-site posts last_changed.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Matches wp_enqueue_media() playlist existence query; cached via set_salted_media_cache().
 			$has_attachment = (bool) $wpdb->get_var(
 				$wpdb->prepare(
 					"SELECT ID
@@ -611,7 +1104,7 @@ function media_site_has_attachment_mime_prefix( string $mime_prefix ): bool {
 			);
 
 			$cached = $has_attachment ? 1 : 0;
-			wp_cache_set( $cache_key, $cached, CACHE_GROUP );
+			set_salted_media_cache( $cache_key, $cached, $salt );
 		}
 
 		return (bool) $cached;
@@ -786,7 +1279,7 @@ add_action( 'deleted_option', __NAMESPACE__ . '\invalidate_image_size_options_ca
  * @return mixed Media-site option value, fallback default, or original `$pre_option`.
  */
 function filter_pre_image_size_option( $pre_option, $option = '', $default_value = false ) {
-	if ( false !== $pre_option || ! is_string( $option ) || '' === $option || is_media_site() || get_current_blog_id() === get_site_id() ) {
+	if ( false !== $pre_option || ! is_string( $option ) || '' === $option || get_current_blog_id() === get_site_id() ) {
 		return $pre_option;
 	}
 
@@ -812,7 +1305,7 @@ function filter_pre_image_size_option( $pre_option, $option = '', $default_value
  * @return mixed Media-site option value, or false if the option does not exist on the media site.
  */
 function filter_image_size_option( $value, $option = '' ) {
-	if ( ! is_string( $option ) || '' === $option || is_media_site() || get_current_blog_id() === get_site_id() ) {
+	if ( ! is_string( $option ) || '' === $option || get_current_blog_id() === get_site_id() ) {
 		return $value;
 	}
 
