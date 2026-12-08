@@ -1091,6 +1091,90 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * The icon of a media site document downsizes once on the content site and twice on the media site.
+	 *
+	 * The plugin's image_downsize callback finds no image on the media site, and the image src callback calls
+	 * wp_get_attachment_image_src() there for the icon, which downsizes again.
+	 */
+	public function test_document_icon_downsizes_once_on_the_content_site_and_twice_on_the_media_site() {
+		$attachment_id = $this->create_media_document();
+		$passes        = [];
+		$resizer       = static function ( $downsize, $id, $size ) use ( &$passes ) {
+			$passes[] = get_current_blog_id();
+
+			if ( ! wp_attachment_is_image( $id ) ) {
+				return false;
+			}
+
+			return [ 'https://resizer.example/' . get_current_blog_id() . '/' . $id . '/' . $size, 150, 150, true ];
+		};
+
+		add_filter( 'image_downsize', $resizer, 5, 3 );
+		$image = wp_get_attachment_image_src( $attachment_id, 'thumbnail', true );
+		remove_filter( 'image_downsize', $resizer, 5 );
+
+		$this->assertIsArray( $image );
+		$this->assertSame( [ $this->content_site_id, $this->media_site_id, $this->media_site_id ], $passes );
+	}
+
+	/**
+	 * Returns whether a resizer like the WordPress VIP one runs, and the content site queries per featured image.
+	 *
+	 * @return array[] Arguments.
+	 */
+	public function data_post_thumbnail_content_site_queries() {
+		return [
+			'without a resizer' => [ false, 1 ],
+			'with a resizer'    => [ true, 2 ],
+		];
+	}
+
+	/**
+	 * A featured image costs one content site query on a warm cache, and two with a resizer like the WordPress VIP one.
+	 *
+	 * Core checks wp_attachment_is_image() on the content site before any filter runs, the VIP resizer checks it again,
+	 * and core doesn't cache an attachment it can't find.
+	 *
+	 * @dataProvider data_post_thumbnail_content_site_queries
+	 *
+	 * @param bool $resize        Whether a resizer runs.
+	 * @param int  $local_queries Expected content site queries.
+	 */
+	public function test_post_thumbnail_queries_on_a_warm_cache( $resize, $local_queries ) {
+		list( $attachment_id ) = $this->create_media_image();
+		$resizer               = static function ( $downsize, $id, $size ) {
+			if ( ! wp_attachment_is_image( $id ) ) {
+				return false;
+			}
+
+			return [ 'https://resizer.example/' . get_current_blog_id() . '/' . $id . '/' . $size, 300, 225, true ];
+		};
+
+		// Keep the post ID apart from the attachment ID, so the content site has no post with the attachment's ID.
+		$post_id = self::factory()->post->create( [ 'import_id' => $attachment_id + 100000 ] );
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		if ( $resize ) {
+			add_filter( 'image_downsize', $resizer, 5, 3 );
+		}
+
+		get_the_post_thumbnail( $post_id, 'medium' );
+		$queries = $this->count_queries(
+			static function () use ( $post_id ) {
+				get_the_post_thumbnail( $post_id, 'medium' );
+			}
+		);
+
+		$this->assertSame(
+			[
+				'media' => 0,
+				'local' => $local_queries,
+			],
+			$queries
+		);
+	}
+
+	/**
 	 * Featured images in the main loop are loaded from the media site in one batch.
 	 */
 	public function test_main_loop_featured_images_load_in_one_batch() {
