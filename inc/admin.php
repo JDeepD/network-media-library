@@ -29,8 +29,8 @@ add_action( 'load-async-upload.php', __NAMESPACE__ . '\switch_to_media_site', 0 
  * Intentionally omitted (unsupported for a plain site switch because they mix a local post ID
  * with media-site attachment IDs):
  * - `set-post-thumbnail`: checks `edit_post` and writes `_thumbnail_id` on the local post.
- * - `get-post-thumbnail-html`: checks `edit_post` on the local post (HTML rendering itself is
- *   switched by `admin_post_thumbnail_html()`).
+ * - `get-post-thumbnail-html`: checks `edit_post` on the local post (the meta box markup is
+ *   fixed by `filter_admin_post_thumbnail_html()`).
  * - `save-attachment-order`: checks `edit_post` on the local post before updating `menu_order`
  *   on attachments.
  * - `parse-media-shortcode`: loads and checks `edit_post` on the local post before expanding
@@ -199,50 +199,46 @@ function filter_wp_prepare_attachment_for_js( array $response, WP_Post $attachme
 }
 add_filter( 'wp_prepare_attachment_for_js', __NAMESPACE__ . '\filter_wp_prepare_attachment_for_js', 0, 2 );
 
-add_filter( 'admin_post_thumbnail_html', __NAMESPACE__ . '\admin_post_thumbnail_html', 99, 3 );
 /**
- * Filters the admin post thumbnail HTML markup to return.
+ * Renders the classic editor's featured image meta box for a media-site thumbnail.
  *
- * @param string   $content      Admin post thumbnail HTML markup.
- * @param int      $post_id      Post ID.
- * @param int|null $thumbnail_id Thumbnail attachment ID, or null if there isn't one.
+ * Core only shows the image when `get_post()` finds the thumbnail ID on the local site, so it
+ * leaves out the image and the remove link, or renders an image without its alt text and
+ * `srcset`. This builds the same markup with the image rendered on the media site.
+ *
+ * @param string          $content      Admin post thumbnail HTML markup.
+ * @param int             $post_id      Post ID.
+ * @param int|string|null $thumbnail_id Thumbnail attachment ID, or null if there isn't one.
+ * @return string Admin post thumbnail HTML markup.
  */
-function admin_post_thumbnail_html( string $content, $post_id, $thumbnail_id ): string {
-	static $switched = false;
+function filter_admin_post_thumbnail_html( $content, $post_id, $thumbnail_id ) {
+	$post = get_post( $post_id );
 
-	if ( $switched ) {
+	if ( ! $post || ! $thumbnail_id || ! should_switch_for_attachment( $thumbnail_id ) ) {
 		return $content;
 	}
 
-	if ( ! $thumbnail_id ) {
+	$size = has_image_size( 'post-thumbnail' ) ? 'post-thumbnail' : [ 266, 266 ];
+
+	/** This filter is documented in wp-admin/includes/post.php */
+	$size  = apply_filters( 'admin_post_thumbnail_size', $size, $thumbnail_id, $post );
+	$image = get_attachment_image( (int) $thumbnail_id, $size );
+
+	if ( ! $image ) {
 		return $content;
 	}
 
-	$content = with_media_site(
-		static function () use ( $thumbnail_id, &$switched ) {
-			$switched = true;
-			try {
-				// $thumbnail_id is passed instead of post_id to avoid warning messages of nonexistent post object.
-				return _wp_post_thumbnail_html( $thumbnail_id, $thumbnail_id );
-			} finally {
-				$switched = false;
-			}
-		}
+	return sprintf(
+		'<p class="hide-if-no-js"><a href="%1$s" id="set-post-thumbnail" aria-describedby="set-post-thumbnail-desc" class="thickbox" role="button" aria-haspopup="dialog" aria-controls="wp-media-modal">%2$s</a></p>'
+		. '<p class="hide-if-no-js howto" id="set-post-thumbnail-desc">%3$s</p>'
+		. '<p class="hide-if-no-js"><a href="#" id="remove-post-thumbnail" role="button">%4$s</a></p>'
+		. '<input type="hidden" id="_thumbnail_id" name="_thumbnail_id" value="%5$s" />',
+		esc_url( get_upload_iframe_src( 'image', $post->ID ) ),
+		$image,
+		// Core's string, so it uses core's translation.
+		esc_html__( 'Click the image to edit or update' ),
+		esc_html( get_post_type_object( $post->post_type )->labels->remove_featured_image ),
+		esc_attr( (string) $thumbnail_id )
 	);
-
-	$post              = get_post( $post_id );
-	$post_type_object  = get_post_type_object( $post->post_type );
-	$has_thumbnail_url = get_the_post_thumbnail_url( $post_id ) !== false;
-
-	if ( false === $has_thumbnail_url ) {
-		$search  = 'class="thickbox"></a>';
-		$replace = 'class="thickbox">' . esc_html( $post_type_object->labels->set_featured_image ) . '</a>';
-	} else {
-		$search  = '<p class="hide-if-no-js"><a href="#" id="remove-post-thumbnail"></a></p>';
-		$replace = '<p class="hide-if-no-js"><a href="#" id="remove-post-thumbnail">' . esc_html( $post_type_object->labels->remove_featured_image ) . '</a></p>';
-	}
-
-	$content = str_replace( $search, $replace, $content );
-
-	return $content;
 }
+add_filter( 'admin_post_thumbnail_html', __NAMESPACE__ . '\filter_admin_post_thumbnail_html', 0, 3 );

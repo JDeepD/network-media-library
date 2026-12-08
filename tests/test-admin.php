@@ -473,6 +473,71 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
+	 * The featured image meta box shows a media-site thumbnail with its alt text, srcset and remove link.
+	 */
+	public function test_featured_image_meta_box_renders_media_site_thumbnail() {
+		$post_id = self::factory()->post->create();
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			// Start the media site's IDs after the local post, so core can't find a local post with the thumbnail's ID.
+			self::factory()->post->create( [ 'import_id' => $post_id + 1 ] );
+			$attachment_id = self::factory()->attachment->create_upload_object( DIR_TESTDATA . '/images/canola.jpg' );
+			update_post_meta( $attachment_id, '_wp_attachment_image_alt', 'Canola field' );
+			$image_url = wp_get_attachment_url( $attachment_id );
+		} finally {
+			restore_current_blog();
+		}
+
+		$this->assertNull( get_post( $attachment_id ) );
+
+		$html = _wp_post_thumbnail_html( $attachment_id, $post_id );
+
+		$this->assertStringContainsString( 'src="' . $image_url . '"', $html );
+		$this->assertStringContainsString( 'alt="Canola field"', $html );
+		$this->assertStringContainsString( 'srcset="', $html );
+		$this->assertStringContainsString( 'id="remove-post-thumbnail" role="button">Remove featured image</a>', $html );
+		$this->assertStringContainsString( 'href="' . esc_url( get_upload_iframe_src( 'image', $post_id ) ) . '"', $html );
+		$this->assertStringContainsString( 'name="_thumbnail_id" value="' . $attachment_id . '"', $html );
+
+		// A local post with the same ID doesn't change the image.
+		$this->assertSame( $attachment_id, self::factory()->post->create( [ 'import_id' => $attachment_id ] ) );
+		$this->assertStringContainsString( 'alt="Canola field"', _wp_post_thumbnail_html( $attachment_id, $post_id ) );
+	}
+
+	/**
+	 * The featured image meta box keeps core's markup on the media site, for local attachments, and without an image.
+	 */
+	public function test_featured_image_meta_box_keeps_core_markup_otherwise() {
+		$post_id = self::factory()->post->create();
+		$filter  = static function ( $for_post_id, $thumbnail_id ) {
+			return apply_filters( 'admin_post_thumbnail_html', 'core', $for_post_id, $thumbnail_id );
+		};
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			$attachment_id = self::factory()->attachment->create_upload_object( DIR_TESTDATA . '/images/canola.jpg' );
+		} finally {
+			restore_current_blog();
+		}
+
+		$this->assertNotSame( 'core', $filter( $post_id, $attachment_id ) );
+		$this->assertSame( 'core', $filter( $post_id, null ) );
+		$this->assertSame( 'core', $filter( $post_id, PHP_INT_MAX ) );
+		$this->assertSame(
+			'core',
+			$this->as_media_site_request(
+				static function () use ( $filter, $post_id, $attachment_id ) {
+					return $filter( $post_id, $attachment_id );
+				}
+			)
+		);
+
+		add_filter( 'network-media-library/is_media_site_attachment', '__return_false' );
+		$this->assertSame( 'core', $filter( $post_id, $attachment_id ) );
+	}
+
+	/**
 	 * Fires `load-upload.php` for a request and returns where it redirects.
 	 *
 	 * @param array $query Query string parameters.
