@@ -147,6 +147,61 @@ class Test_Capabilities extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Block editor media collections use the originating site's edit context capability.
+	 *
+	 * @dataProvider data_rest_media_read_roles
+	 * @param string $role        Role on the content site.
+	 * @param int    $collection  Expected HTTP status for the edit-context collection.
+	 * @param int    $own         Expected HTTP status for the user's own private media.
+	 * @param int    $others      Expected HTTP status for another user's private media.
+	 */
+	public function test_rest_media_reads_use_originating_role( string $role, int $collection, int $own, int $others ) {
+		$user_id  = self::factory()->user->create( [ 'role' => $role ] );
+		$other_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		$this->assertFalse( is_user_member_of_blog( $user_id, $this->media_site_id ) );
+		wp_set_current_user( $user_id );
+
+		list( $own_id, $other_attachment_id ) = with_media_site(
+			static function () use ( $user_id, $other_id ) {
+				return [
+					self::factory()->attachment->create( [
+						'post_author' => $user_id,
+						'post_status' => 'private',
+					] ),
+					self::factory()->attachment->create( [
+						'post_author' => $other_id,
+						'post_status' => 'private',
+					] ),
+				];
+			}
+		);
+
+		$request = new WP_REST_Request( 'GET', '/wp/v2/media' );
+		$request->set_query_params( [
+			'context' => 'edit',
+			'_fields' => 'id',
+		] );
+		$this->assertSame( $collection, rest_do_request( $request )->get_status() );
+
+		$this->assertSame( $own, rest_do_request( '/wp/v2/media/' . $own_id )->get_status() );
+		$this->assertSame( $others, rest_do_request( '/wp/v2/media/' . $other_attachment_id )->get_status() );
+	}
+
+	/**
+	 * Supplies the same role boundaries as single-site REST media.
+	 *
+	 * @return array Content site roles and expected response statuses.
+	 */
+	public static function data_rest_media_read_roles(): array {
+		return [
+			'editor'      => [ 'editor', 200, 200, 200 ],
+			'author'      => [ 'author', 200, 200, 403 ],
+			'contributor' => [ 'contributor', 200, 200, 403 ],
+			'subscriber'  => [ 'subscriber', 403, 200, 403 ],
+		];
+	}
+
+	/**
 	 * The REST media update uses the permissions of the originating site.
 	 *
 	 * @dataProvider data_rest_media_edit_roles

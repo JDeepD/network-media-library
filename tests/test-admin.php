@@ -43,6 +43,35 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Core's AJAX library exposes private media only to roles that can query it.
+	 *
+	 * @dataProvider data_ajax_attachment_query_roles
+	 * @param string $role   User role on the content site.
+	 * @param bool   $can_read_private Whether the site's role can query private media.
+	 */
+	public function test_ajax_attachment_query_uses_role_to_include_private_media( string $role, bool $can_read_private ) {
+		$user_id = self::factory()->user->create( [ 'role' => $role ] );
+		$this->assertFalse( is_user_member_of_blog( $user_id, $this->media_site_id ) );
+		wp_set_current_user( $user_id );
+
+		$query = $this->get_ajax_attachment_query();
+
+		$this->assertSame( $can_read_private ? 'inherit,private' : 'inherit', $query['post_status'] );
+	}
+
+	/**
+	 * Supplies uploader roles for the AJAX library.
+	 *
+	 * @return array Content site roles and whether they can query private media.
+	 */
+	public static function data_ajax_attachment_query_roles(): array {
+		return [
+			'author' => [ 'author', false ],
+			'editor' => [ 'editor', true ],
+		];
+	}
+
+	/**
 	 * Mixed local-post and media-site AJAX actions are not switched.
 	 */
 	public function test_mixed_context_ajax_actions_are_not_switched() {
@@ -535,6 +564,37 @@ class Test_Admin extends Multisite_Test_Case {
 
 		add_filter( 'network-media-library/is_media_site_attachment', '__return_false' );
 		$this->assertSame( 'core', $filter( $post_id, $attachment_id ) );
+	}
+
+	/**
+	 * Runs the core AJAX handler far enough to inspect its media query.
+	 *
+	 * @return array The final query arguments.
+	 */
+	private function get_ajax_attachment_query(): array {
+		require_once ABSPATH . 'wp-admin/includes/ajax-actions.php';
+		$query = [];
+		$stop  = static function ( $args ) use ( &$query ) {
+			$query = $args;
+			throw new \RuntimeException( 'Attachment query captured' );
+		};
+
+		add_filter( 'ajax_query_attachments_args', $stop, PHP_INT_MAX );
+		add_action( 'wp_ajax_query-attachments', 'wp_ajax_query_attachments', 1 );
+		try {
+			do_action( 'wp_ajax_query-attachments' );
+		} catch ( \RuntimeException $exception ) {
+			$this->assertSame( 'Attachment query captured', $exception->getMessage() );
+		} finally {
+			if ( get_current_blog_id() === $this->media_site_id ) {
+				restore_current_blog();
+			}
+			remove_action( 'wp_ajax_query-attachments', 'wp_ajax_query_attachments', 1 );
+			remove_filter( 'ajax_query_attachments_args', $stop, PHP_INT_MAX );
+			unset( $_REQUEST['query'] );
+		}
+
+		return $query;
 	}
 
 	/**

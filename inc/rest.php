@@ -11,6 +11,7 @@ namespace Network_Media_Library;
 
 use WP_Error;
 use WP_Post;
+use WP_REST_Attachments_Controller;
 use WP_REST_Posts_Controller;
 use WP_REST_Request;
 use WP_REST_Response;
@@ -56,6 +57,21 @@ function matches_media_rest_route( string $route, array $media_routes ): bool {
 }
 
 /**
+ * Detects single-item requests for a legacy attachment stored on the content site.
+ *
+ * @param WP_REST_Request $request REST request.
+ * @return bool Whether the core media item route should stay local.
+ */
+function is_local_rest_media_item( WP_REST_Request $request ): bool {
+	if ( ! preg_match( '~^/wp/v2/media/([0-9]+)/?$~i', $request->get_route(), $matches ) ) {
+		return false;
+	}
+
+	$attachment_id = (int) ( $request['id'] ?? $matches[1] );
+	return $attachment_id > 0 && ! is_media_site_attachment( $attachment_id );
+}
+
+/**
  * Clears the content site's parent post before WordPress validates media requests.
  *
  * @param mixed           $result  Pre-calculated dispatch result, if any.
@@ -64,9 +80,14 @@ function matches_media_rest_route( string $route, array $media_routes ): bool {
  * @return mixed The pre-calculated dispatch result.
  */
 function clear_rest_media_parent( $result, WP_REST_Server $server, WP_REST_Request $request ) {
-	if ( null === $result && isset( $request['post'] ) && ! is_media_site()
-		&& matches_media_rest_route( $request->get_route(), get_media_rest_routes() ) ) {
+	if ( null === $result && ! is_media_site()
+		&& matches_media_rest_route( $request->get_route(), get_media_rest_routes() )
+		&& ! is_local_rest_media_item( $request ) ) {
 		unset( $request['post'] );
+
+		if ( '/wp/v2/media' === strtolower( rtrim( $request->get_route(), '/' ) ) ) {
+			unset( $request['parent'], $request['parent_exclude'] );
+		}
 	}
 
 	return $result;
@@ -81,18 +102,88 @@ add_filter( 'rest_pre_dispatch', __NAMESPACE__ . '\clear_rest_media_parent', 0, 
  * @return callable Scoped callback.
  */
 function wrap_rest_media_callback( callable $callback, bool $clear_parent ): callable {
-	return static function ( ...$args ) use ( $callback, $clear_parent ) {
+	$attachment_callback = is_array( $callback ) && $callback[0] instanceof WP_REST_Attachments_Controller;
+
+	return static function ( ...$args ) use ( $callback, $clear_parent, $attachment_callback ) {
+		// Parameter callbacks receive the request as their second argument.
+		$request = $clear_parent ? $args[0] : $args[1];
+		if ( is_local_rest_media_item( $request ) ) {
+			return $callback( ...$args );
+		}
+
 		if ( $clear_parent ) {
 			// Batch handlers receive a different request object than pre-dispatch.
-			unset( $args[0]['post'] );
+			unset( $request['post'] );
+			if ( $attachment_callback ) {
+				unset( $request['parent'], $request['parent_exclude'] );
+			}
 		}
 
 		return with_media_site(
-			static function () use ( $callback, $args ) {
-				return $callback( ...$args );
+			static function () use ( $callback, $args, $attachment_callback ) {
+				return $attachment_callback ? call_shared_rest_attachment_callback( $callback, $args ) : $callback( ...$args );
 			}
 		);
 	};
+}
+
+/**
+ * Adds the filters needed only while core handles a switched attachment request.
+ *
+ * @param callable $callback Attachment controller callback.
+ * @param array    $args     Arguments to pass to the callback.
+ * @return mixed Controller result.
+ */
+function call_shared_rest_attachment_callback( callable $callback, array $args ) {
+	if ( 'get_items_permissions_check' === $callback[1] ) {
+		$edit_context = static function ( array $caps, string $cap, int $user_id, array $context ): array {
+			return 'edit_posts' === $cap ? allow_media_library_access( $caps, $cap, $user_id, $context, true ) : $caps;
+		};
+
+		add_filter( 'map_meta_cap', $edit_context, 10, 4 );
+		try {
+			return $callback( ...$args );
+		} finally {
+			remove_filter( 'map_meta_cap', $edit_context );
+		}
+	}
+
+	$media_url = __NAMESPACE__ . '\filter_shared_rest_attachment_url';
+	if ( false !== has_filter( 'rest_url', $media_url ) ) {
+		return $callback( ...$args );
+	}
+
+	add_filter( 'rest_url', $media_url, 10, 4 );
+	try {
+		return $callback( ...$args );
+	} finally {
+		remove_filter( 'rest_url', $media_url );
+	}
+}
+
+/**
+ * Generates attachment REST URLs in the requesting site's permalink format.
+ *
+ * @param string   $url     Generated REST URL.
+ * @param string   $path    REST route.
+ * @param int|null $site_id Site requested by the caller.
+ * @param string   $scheme URL scheme.
+ * @return string Generated REST URL.
+ */
+function filter_shared_rest_attachment_url( string $url, string $path, $site_id, string $scheme ): string {
+	$origin_site_id = get_cross_site_media_origin();
+
+	if ( ! $origin_site_id || ( null !== $site_id && get_site_id() !== (int) $site_id )
+		|| ! preg_match( '~^/wp/v2/(?:media(?:/[0-9]+)?|types/attachment)$~', $path ) ) {
+		return $url;
+	}
+
+	return with_blog(
+		$origin_site_id,
+		static function () use ( $path, $scheme ) {
+			return rest_url( $path, $scheme );
+		}
+	);
 }
 
 /**
@@ -196,6 +287,9 @@ function dispatch_rest_post_with_featured_media( $result, WP_REST_Request $reque
 	}
 
 	$featured_media = (int) $request['featured_media'];
+	if ( $featured_media > 0 && ! is_media_site_attachment( $featured_media ) ) {
+		return $result;
+	}
 
 	if ( $featured_media && ! with_media_site(
 		static function () use ( $featured_media ) {
@@ -323,7 +417,7 @@ function filter_rest_post_links( $response, WP_Post $post ) {
 	$response->remove_link( 'https://api.w.org/attachment' );
 
 	$featured_media = get_post_thumbnail_id( $post );
-	if ( ! $featured_media ) {
+	if ( ! is_media_site_attachment( $featured_media ) ) {
 		return $response;
 	}
 

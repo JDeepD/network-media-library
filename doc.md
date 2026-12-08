@@ -81,6 +81,8 @@ Register Attachment field groups in PHP or Local JSON, or save them on the media
 
 Reported as compatible upstream: [BuddyPress](https://wordpress.org/plugins/buddypress/), [Extended CPTs](https://github.com/johnbillion/extended-cpts), [Gutenberg](https://wordpress.org/plugins/gutenberg/), [Stream](https://wordpress.org/plugins/stream/), [User Profile Picture](https://wordpress.org/plugins/metronet-profile-picture/).
 
+REST media requests that explicitly query non-default statuses or reassign an attachment's author still require the corresponding permissions on the media site.
+
 When a plugin nests new post inserts on the same content site before `save_post`, it should set the shared featured image after insertion.
 
 ## Development

@@ -102,14 +102,20 @@ function allows_cross_site_attachment_deletion( int $attachment_id, int $user_id
 /**
  * Checks the mapped media capabilities against the role on the originating site.
  *
- * @param string[] $caps    Capabilities for the meta capability.
- * @param string   $cap     Capability name.
- * @param int      $user_id The user ID.
- * @param array    $args    Adds the context to the cap. Typically the object ID.
+ * @param string[] $caps             Capabilities for the meta capability.
+ * @param string   $cap              Capability name.
+ * @param int      $user_id          The user ID.
+ * @param array    $args             Adds the context to the cap. Typically the object ID.
+ * @param bool     $media_collection Whether core is checking the REST media collection's edit context.
  * @return string[] Updated capabilities.
  */
-function allow_media_library_access( array $caps, string $cap, int $user_id, array $args ): array {
-	if ( ! in_array( $cap, [ 'edit_post', 'delete_post', 'upload_files' ], true ) || in_array( 'do_not_allow', $caps, true ) ) {
+function allow_media_library_access( array $caps, string $cap, int $user_id, array $args, bool $media_collection = false ): array {
+	$attachment_cap = in_array( $cap, [ 'read_post', 'edit_post', 'delete_post' ], true );
+	$media_cap      = 'upload_files' === $cap
+		|| ( 'edit_posts' === $cap && $media_collection )
+		|| ( 'read_private_posts' === $cap && doing_action( 'wp_ajax_query-attachments' ) );
+
+	if ( ( ! $attachment_cap && ! $media_cap ) || in_array( 'do_not_allow', $caps, true ) ) {
 		return $caps;
 	}
 
@@ -118,7 +124,7 @@ function allow_media_library_access( array $caps, string $cap, int $user_id, arr
 		return $caps;
 	}
 
-	if ( 'upload_files' !== $cap ) {
+	if ( $attachment_cap ) {
 		$attachment = isset( $args[0] ) ? get_post( $args[0] ) : null;
 		if ( ! $attachment || 'attachment' !== $attachment->post_type ) {
 			return $caps;
@@ -139,7 +145,7 @@ function allow_media_library_access( array $caps, string $cap, int $user_id, arr
 		}
 	}
 
-	// Core has already mapped the object capability on the media site.
+	// Core mapped the requirements on the media site. Evaluate them on the originating site.
 	$allowed = with_blog(
 		$origin_site_id,
 		static function () use ( $user_id, $caps ) {
