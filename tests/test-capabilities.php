@@ -745,26 +745,20 @@ class Test_Capabilities extends Multisite_Test_Case {
 		$content_site = get_site();
 		add_user_to_blog( $this->media_site_id, $author_id, 'author' );
 
-		with_media_site(
-			function () use ( $author_id, $other_id, $content_site ) {
-				// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate a request bootstrapped on the media site.
-				$GLOBALS['current_blog'] = get_site();
-				try {
-					$own   = self::factory()->attachment->create( [ 'post_author' => $author_id ] );
-					$other = self::factory()->attachment->create( [ 'post_author' => $other_id ] );
+		$this->set_request_site( get_site( $this->media_site_id ) );
+		try {
+			$own   = self::factory()->attachment->create( [ 'post_author' => $author_id ] );
+			$other = self::factory()->attachment->create( [ 'post_author' => $other_id ] );
 
-					$this->assertTrue( user_can( $author_id, 'upload_files' ) );
-					$this->assertTrue( user_can( $author_id, 'edit_post', $own ) );
-					$this->assertFalse( user_can( $author_id, 'edit_post', $other ) );
-					$this->assertTrue( user_can( $author_id, 'delete_post', $own ) );
-					$this->assertInstanceOf( \WP_Post::class, wp_delete_attachment( $own, true ) );
-					$this->assertNull( get_post( $own ) );
-				} finally {
-					// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the simulated request origin.
-					$GLOBALS['current_blog'] = $content_site;
-				}
-			}
-		);
+			$this->assertTrue( user_can( $author_id, 'upload_files' ) );
+			$this->assertTrue( user_can( $author_id, 'edit_post', $own ) );
+			$this->assertFalse( user_can( $author_id, 'edit_post', $other ) );
+			$this->assertTrue( user_can( $author_id, 'delete_post', $own ) );
+			$this->assertInstanceOf( \WP_Post::class, wp_delete_attachment( $own, true ) );
+			$this->assertNull( get_post( $own ) );
+		} finally {
+			$this->set_request_site( $content_site );
+		}
 	}
 
 	/**

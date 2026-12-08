@@ -19,10 +19,22 @@ defined( 'ABSPATH' ) || exit;
  * @return int Originating site ID, or zero outside cross-site media operations.
  */
 function get_cross_site_media_origin(): int {
-	$site_id        = get_current_blog_id();
-	$origin_site_id = (int) $GLOBALS['current_blog']->blog_id;
+	$media_site_id = get_site_id();
+	if ( get_current_blog_id() !== $media_site_id ) {
+		return 0;
+	}
 
-	return $site_id !== $origin_site_id && get_site_id() === $site_id ? $origin_site_id : 0;
+	$stack = $GLOBALS['_wp_switched_stack'] ?? [];
+	if ( is_array( $stack ) ) {
+		for ( $i = count( $stack ) - 1; $i >= 0; $i-- ) {
+			$blog_id = (int) $stack[ $i ];
+			if ( $blog_id > 0 && $blog_id !== $media_site_id ) {
+				return $blog_id;
+			}
+		}
+	}
+
+	return 0;
 }
 
 /**
@@ -114,7 +126,12 @@ function allow_media_library_access( array $caps, string $cap, int $user_id, arr
 	$media_cap      = 'upload_files' === $cap
 		|| ( 'edit_posts' === $cap && $media_collection )
 		|| ( 'read_private_posts' === $cap && doing_action( 'wp_ajax_query-attachments' ) )
-		|| ( 'edit_theme_options' === $cap && doing_action( 'wp_ajax_custom-header-crop' ) );
+		|| ( 'edit_theme_options' === $cap && (
+			doing_action( 'wp_ajax_custom-header-crop' )
+			|| doing_action( 'wp_ajax_custom-header-add' )
+			|| doing_action( 'wp_ajax_custom-header-remove' )
+			|| doing_action( 'wp_ajax_custom-background-add' )
+		) );
 
 	if ( ( ! $attachment_cap && ! $media_cap ) || in_array( 'do_not_allow', $caps, true ) ) {
 		return $caps;
@@ -170,6 +187,52 @@ function allow_media_library_access( array $caps, string $cap, int $user_id, arr
 add_filter( 'map_meta_cap', __NAMESPACE__ . '\\allow_media_library_access', 10, 4 );
 
 /**
+ * Blocks parent-post `read_post` fallbacks against the media site during cross-site attachment checks.
+ *
+ * Core's REST controller and SCF's gallery sidebar fall back to `current_user_can( 'read_post', $parent_id )`
+ * when an inherited attachment fails its own `read_post` check. Evaluating that fallback on the media site
+ * would let a media-site-only member read private or draft parent attachments through a content site.
+ *
+ * @param string[] $caps    Primitive capabilities mapped by core.
+ * @param string   $cap     Capability name.
+ * @param int      $user_id The user ID.
+ * @param array    $args    Additional context arguments (typically object ID).
+ * @return string[] Updated capabilities.
+ */
+function restrict_cross_site_parent_read( array $caps, string $cap, int $user_id, array $args ): array { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve map_meta_cap signature.
+	if ( ! in_array( $cap, [ 'read_post', 'read_page' ], true ) || in_array( 'do_not_allow', $caps, true ) || ! get_cross_site_media_origin() ) {
+		return $caps;
+	}
+
+	$post = isset( $args[0] ) ? get_post( $args[0] ) : null;
+	if ( $post && 'attachment' !== $post->post_type ) {
+		return [ 'do_not_allow' ];
+	}
+
+	return $caps;
+}
+
+/**
+ * Runs a callback with non-attachment `read_post` fallbacks blocked on the media site.
+ *
+ * @param callable $callback Callback to execute.
+ * @return mixed Callback return value.
+ */
+function with_restricted_cross_site_parent_read( callable $callback ) {
+	$filter = __NAMESPACE__ . '\restrict_cross_site_parent_read';
+	if ( false !== has_filter( 'map_meta_cap', $filter ) ) {
+		return $callback();
+	}
+
+	add_filter( 'map_meta_cap', $filter, 10, 4 );
+	try {
+		return $callback();
+	} finally {
+		remove_filter( 'map_meta_cap', $filter, 10 );
+	}
+}
+
+/**
  * Protects shared attachments when callers delete or trash without a capability check.
  *
  * @param WP_Post|false|null $result       The result of an earlier filter, or null to proceed.
@@ -187,10 +250,14 @@ function protect_shared_attachment( $result, WP_Post $post, bool $force_delete =
 		return $result;
 	}
 
-	// Require the normal delete capability for cleanup even when a caller skips the check.
-	$allow_upload_cleanup = $force_delete && doing_action( 'wp_ajax_media-create-image-subsizes' ) && current_user_can( 'delete_post', $post->ID );
+	$user_id = get_current_user_id();
 
-	return allows_cross_site_attachment_deletion( $post->ID, get_current_user_id(), $origin_site_id, $allow_upload_cleanup ) ? $result : false;
+	// Require the normal delete capability for cleanup even when a caller skips the check.
+	if ( $force_delete && is_failed_image_upload_cleanup( $post->ID, $user_id ) ) {
+		return current_user_can( 'delete_post', $post->ID ) ? $result : false;
+	}
+
+	return allows_cross_site_attachment_deletion( $post->ID, $user_id, $origin_site_id, false ) ? $result : false;
 }
 add_filter( 'pre_delete_attachment', __NAMESPACE__ . '\\protect_shared_attachment', 0, 3 );
 add_filter( 'pre_trash_post', __NAMESPACE__ . '\\protect_shared_attachment', 0, 2 );
@@ -218,6 +285,16 @@ function protect_shared_attachment_status( array $data, array $postarr ): array 
 	}
 
 	if ( 'auto-draft' === $data['post_status'] || ! allows_cross_site_attachment_deletion( $attachment->ID, get_current_user_id(), $origin_site_id ) ) {
+		if ( 'trash' === $data['post_status'] ) {
+			// Core calls wp_add_trashed_suffix_to_post_name_for_post() before this filter runs,
+			// which already writes `{$slug}__trashed` to the DB and saves the original slug in `_wp_desired_post_slug`.
+			$desired_slugs = get_post_meta( $attachment->ID, '_wp_desired_post_slug', false );
+			$desired_slug  = is_array( $desired_slugs ) && $desired_slugs ? end( $desired_slugs ) : '';
+			if ( is_string( $desired_slug ) && '' !== $desired_slug ) {
+				$data['post_name'] = wp_slash( $desired_slug );
+			}
+			delete_post_meta( $attachment->ID, '_wp_desired_post_slug' );
+		}
 		$data['post_status'] = $attachment->post_status;
 	}
 
