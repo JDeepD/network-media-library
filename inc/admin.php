@@ -71,6 +71,16 @@ add_action( 'load-async-upload.php', __NAMESPACE__ . '\switch_to_media_site', 0 
 
 /**
  * Registers the AJAX actions that switch to the media site.
+ *
+ * Intentionally omitted (unsupported for a plain site switch because they mix a local post ID
+ * with media-site attachment IDs):
+ * - `set-post-thumbnail`: checks `edit_post` and writes `_thumbnail_id` on the local post.
+ * - `get-post-thumbnail-html`: checks `edit_post` on the local post (HTML rendering itself is
+ *   switched by `admin_post_thumbnail_html()`).
+ * - `save-attachment-order`: checks `edit_post` on the local post before updating `menu_order`
+ *   on attachments.
+ * - `parse-media-shortcode`: loads and checks `edit_post` on the local post before expanding
+ *   media shortcodes.
  */
 function register_ajax_switches() {
 	/**
@@ -84,6 +94,7 @@ function register_ajax_switches() {
 		'network-media-library/ajax_actions',
 		[
 			'upload-attachment',
+			'media-create-image-subsizes',
 			'get-attachment',
 			'save-attachment',
 			'save-attachment-compat',
