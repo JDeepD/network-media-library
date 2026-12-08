@@ -44,8 +44,14 @@ if [[ ! -d "$release_dir" ]]; then
 	tar -xzf "$staging_dir/wordpress.tar.gz" -C "$staging_dir/release"
 
 
-	curl -fsSL --retry 2 --connect-timeout 10 --speed-time 20 --speed-limit 1024 "https://codeload.github.com/WordPress/wordpress-develop/tar.gz/refs/tags/$wp_version" -o "$staging_dir/wordpress-develop.tar.gz"
-	test_library="wordpress-develop-$wp_version/tests/phpunit"
+	# wordpress-develop tags major releases with a .0 patch number (7.2 is tagged 7.2.0).
+	develop_tag=$wp_version
+	if [[ $develop_tag =~ ^[0-9]+\.[0-9]+$ ]]; then
+		develop_tag="$develop_tag.0"
+	fi
+
+	curl -fsSL --retry 2 --connect-timeout 10 --speed-time 20 --speed-limit 1024 "https://codeload.github.com/WordPress/wordpress-develop/tar.gz/refs/tags/$develop_tag" -o "$staging_dir/wordpress-develop.tar.gz"
+	test_library="wordpress-develop-$develop_tag/tests/phpunit"
 	tar -xzf "$staging_dir/wordpress-develop.tar.gz" -C "$staging_dir/release" --strip-components=3 "$test_library/includes" "$test_library/data"
 
 	mv "$staging_dir/release" "$release_dir"
