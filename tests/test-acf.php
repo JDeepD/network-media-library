@@ -414,8 +414,9 @@ class ACF_Test extends Multisite_Test_Case {
 					if ( ! $callback instanceof \Closure ) {
 						return false;
 					}
-					$closure = new \ReflectionFunction( $callback );
-					return $native === ( $closure->getStaticVariables()['native'] ?? null );
+					$closure        = new \ReflectionFunction( $callback );
+					$wrapped_native = $closure->getStaticVariables()['native'] ?? null;
+					return $native === $wrapped_native;
 				} );
 				$this->assertCount( 1, $wrappers, $hook );
 			}
