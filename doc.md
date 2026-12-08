@@ -61,17 +61,9 @@ The `network-media-library/allow_delete` filter lets you override the deletion p
 
 Using `__return_true` allows every content-site Editor to delete any shared file. A deletion removes the shared copy for all sites that use it.
 
-## Image sizes
+## Media screen and image sizes
 
-On non-media sites, the core image-size options (`thumbnail_*`, `medium_*`, `medium_large_*`, and `large_*` width, height, and crop) are read-only and always resolve to the media site's values, including when a media-site request calls `switch_to_blog()` to a content site. On **Settings → Media**, those inputs are disabled and excluded from saved options.
-
-Direct writes such as `update_option()` or `wp option update` on a content site write to that site's own options table and appear to succeed, but subsequent reads (`get_option()`, `wp_get_registered_image_subsizes()`) keep returning the media site's value. Change core image sizes on the media site instead. Theme- and plugin-registered sizes added with `add_image_size()` are configured per request and are not affected.
-
-## Media screen on non-media sites
-
-The Media screen lists the central library in both grid and list mode. On non-media sites, list mode shows "Uploaded to" without Attach or Detach links, hides Empty Trash, and refuses core's delete, trash, untrash, attach, and detach requests with a 403, because `upload.php` processes those on the local site before it lists media-site attachments. Bulk actions that other plugins add to `upload.php` are not blocked and also run on the local site with media-site attachment IDs; disable them on non-media sites or make them switch to the media site.
-
-The media modal's month filter is cached on the media site and refreshed when an attachment is added, deleted, trashed, untrashed, or changes date, status, or MIME type through the usual WordPress functions. Code that changes attachments with direct database queries (including core's `set_post_type()`) does not refresh it; call `wp_cache_set_last_changed( 'network-media-library' )` on the media site afterwards.
+On sites other than the media site, the Media screen shows the shared library in grid mode only. Requests for list mode, or for the bulk, delete, attach and detach actions that `upload.php` would run on the local site, redirect to the grid. Images are uploaded and rendered on the media site, so they use the image sizes set on its Settings → Media screen. The media modal's month filter lists the local site's months; use core's `media_library_months_with_files` filter if you need the media site's.
 
 ## Compatibility
 
