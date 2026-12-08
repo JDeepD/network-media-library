@@ -13,6 +13,8 @@ use WP_HTML_Tag_Processor;
 use WP_Post;
 use WP_Query;
 
+defined( 'ABSPATH' ) || exit;
+
 /**
  * Returns whether rendering an attachment should switch to the network media library site.
  *

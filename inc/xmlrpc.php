@@ -9,6 +9,8 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+defined( 'ABSPATH' ) || exit;
+
 /**
  * Fires after the XML-RPC user has been authenticated, but before the rest of the method logic begins, in order to
  * switch to the network media library site when querying media.
