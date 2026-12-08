@@ -292,6 +292,49 @@ class Test_REST extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Saved network media links embed the image and keep later embeds local.
+	 */
+	public function test_featured_media_and_term_embed_use_their_own_sites() {
+		$post_id = self::factory()->post->create();
+		$term_id = self::factory()->category->create( [ 'name' => 'Content site category' ] );
+		wp_set_post_categories( $post_id, [ $term_id ] );
+
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$this->assertNull( get_post( $attachment_id ) );
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		$request = new WP_REST_Request( 'GET', '/wp/v2/posts/' . $post_id );
+		$request->set_query_params( [ '_fields' => 'id,_links' ] );
+		$response = rest_do_request( $request );
+		$data     = rest_get_server()->response_to_data( $response, true );
+
+		$this->assertArrayHasKey( 'wp:featuredmedia', $data['_links'] );
+		$this->assertSame( rest_url( '/wp/v2/media/' . $attachment_id ), $data['_links']['wp:featuredmedia'][0]['href'] );
+		$this->assertArrayNotHasKey( 'wp:attachment', $data['_links'] );
+		$this->assertSame( $attachment_id, $data['_embedded']['wp:featuredmedia'][0]['id'] );
+		$this->assertSame( $url, $data['_embedded']['wp:featuredmedia'][0]['source_url'] );
+		$this->assertSame( 'Content site category', $data['_embedded']['wp:term'][0][0]['name'] );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+	}
+
+	/**
+	 * A colliding local post ID cannot make private media visible to anonymous readers.
+	 */
+	public function test_private_featured_media_is_not_linked_to_anonymous_reader() {
+		list( $attachment_id ) = $this->create_media_image( 'private' );
+		self::factory()->post->create( [ 'import_id' => $attachment_id ] );
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		$request = new WP_REST_Request( 'GET', '/wp/v2/posts/' . $post_id );
+		$request->set_query_params( [ '_fields' => 'id,_links' ] );
+		$response = rest_do_request( $request );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertArrayNotHasKey( 'https://api.w.org/featuredmedia', $response->get_links() );
+	}
+
+	/**
 	 * Registers a site-sensitive endpoint that can participate in a REST batch.
 	 *
 	 * @param string   $route_namespace REST API namespace.

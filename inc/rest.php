@@ -256,3 +256,57 @@ function dispatch_rest_post_with_featured_media( $result, WP_REST_Request $reque
 	}
 }
 add_filter( 'rest_dispatch_request', __NAMESPACE__ . '\dispatch_rest_post_with_featured_media', PHP_INT_MAX, 4 );
+
+/**
+ * Registers link filters for REST-enabled post types.
+ */
+function add_rest_post_link_filters() {
+	foreach ( get_post_types( [ 'show_in_rest' => true ] ) as $post_type ) {
+		add_filter( "rest_prepare_{$post_type}", __NAMESPACE__ . '\filter_rest_post_links', 10, 2 );
+	}
+}
+add_action( 'rest_api_init', __NAMESPACE__ . '\add_rest_post_link_filters', 99 );
+
+/**
+ * Resolves featured media links against the media site.
+ *
+ * @param WP_REST_Response $response Post response.
+ * @param WP_Post          $post     Content site post.
+ * @return WP_REST_Response Post response.
+ */
+function filter_rest_post_links( $response, WP_Post $post ) {
+	if ( ! $response instanceof WP_REST_Response || is_media_site() || get_current_blog_id() === get_site_id() || ! $response->get_links() ) {
+		return $response;
+	}
+
+	// An attachment parent ID belongs to the media site and can collide with a local post ID.
+	$response->remove_link( 'https://api.w.org/attachment' );
+
+	$featured_media = get_post_thumbnail_id( $post );
+	if ( ! $featured_media ) {
+		return $response;
+	}
+
+	$relation = 'https://api.w.org/featuredmedia';
+	$response->remove_link( $relation );
+
+	$route = with_media_site(
+		static function () use ( $featured_media ) {
+			$attachment = get_post( $featured_media );
+			if ( ! $attachment || 'attachment' !== $attachment->post_type
+				|| ( 'publish' !== get_post_status( $attachment ) && ! current_user_can( 'read_post', $featured_media ) ) ) {
+				return '';
+			}
+
+			return function_exists( 'rest_get_route_for_post' )
+				? rest_get_route_for_post( $attachment )
+				: '/wp/v2/media/' . $featured_media;
+		}
+	);
+
+	if ( $route ) {
+		$response->add_link( $relation, rest_url( $route ), [ 'embeddable' => true ] );
+	}
+
+	return $response;
+}
