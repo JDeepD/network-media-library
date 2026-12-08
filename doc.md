@@ -75,7 +75,9 @@ Explicitly supported plugins:
 * [Regenerate Thumbnails](https://wordpress.org/plugins/regenerate-thumbnails/)
 * [WP User Avatars](https://wordpress.org/plugins/wp-user-avatars/)
 
-ACF Image, File and Gallery fields resolve shared media using the configured return format. Relationship and Post Object fields resolve shared media when their post type is restricted to Attachment. Use the site ownership filter for older attachments stored locally.
+ACF Image, File and Gallery fields resolve shared media. For readable attachments, REST standard uses the configured return format. In REST light, Image and File use their configured formats and Gallery returns IDs. Use the site ownership filter for older attachments stored locally. A gallery with both local and shared attachments keeps the saved IDs when edited and displays an empty control. Gallery sidebar updates and sorting operate on attachments from one site per request.
+
+Register Attachment field groups in PHP or Local JSON, or save them on the media site. The media modal loads fields from the media site, so groups saved only in a content site's database are unavailable there.
 
 Reported as compatible upstream: [BuddyPress](https://wordpress.org/plugins/buddypress/), [Extended CPTs](https://github.com/johnbillion/extended-cpts), [Gutenberg](https://wordpress.org/plugins/gutenberg/), [Stream](https://wordpress.org/plugins/stream/), [User Profile Picture](https://wordpress.org/plugins/metronet-profile-picture/).
 
