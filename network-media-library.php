@@ -12,7 +12,7 @@
  * - [Network Shared Media](https://wordpress.org/plugins/network-shared-media/)
  *
  * @package   network-media-library
- * @link      https://github.com/JDeepD/network-media-library
+ * @link      https://github.com/JDeepD/network-media-library-extended
  * @author    John Blackbourn <john@johnblackbourn.com>, Dominik Schilling <d.schilling@inpsyde.com>, Frank Bültge <f.bueltge@inpsyde.com>, Jaydeep Das
  * @copyright 2019 Human Made, 2026 Jaydeep Das
  * @license   https://opensource.org/licenses/MIT
@@ -20,10 +20,10 @@
  * Plugin Name: Network Media Library Extended
  * Description: Network Media Library Extended provides a central media library that's shared across all sites on the Multisite network.
  * Network:     true
- * Plugin URI:  https://github.com/JDeepD/network-media-library
+ * Plugin URI:  https://github.com/JDeepD/network-media-library-extended
  * Version:     1.6.0
  * Author:      John Blackbourn, Dominik Schilling, Frank Bültge, Jaydeep Das
- * Author URI:  https://github.com/JDeepD/network-media-library/graphs/contributors
+ * Author URI:  https://github.com/JDeepD/network-media-library-extended/graphs/contributors
  * License:     MIT
  * License URI: ./LICENSE
  * Text Domain: network-media-library

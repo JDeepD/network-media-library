@@ -15,7 +15,7 @@ This small plugin transparently shares media from one central media library site
 
 The plugin is a Composer package, `jdeepd/network-media-library-extended`. It isn't on Packagist, so add this repository first:
 
-    composer config repositories.network-media-library-extended vcs https://github.com/JDeepD/network-media-library
+    composer config repositories.network-media-library-extended vcs https://github.com/JDeepD/network-media-library-extended
     composer require jdeepd/network-media-library-extended
 
 If you don't use Composer, install the plugin as you would normally.
