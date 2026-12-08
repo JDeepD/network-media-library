@@ -12,6 +12,16 @@ namespace Network_Media_Library;
 use WP_Post;
 
 /**
+ * Object cache group used for cached media-site metadata.
+ *
+ * Kept blog-scoped (non-global) so reads and writes inside `with_media_site()`
+ * share a single entry per media site across every site on the network.
+ *
+ * @var string
+ */
+const CACHE_GROUP = 'network-media-library';
+
+/**
  * Prevents attempts to attach an attachment to a post ID during upload.
  */
 function prevent_attaching() {
@@ -230,3 +240,149 @@ function filter_wp_prepare_attachment_for_js( array $response, WP_Post $attachme
 	return $response;
 }
 add_filter( 'wp_prepare_attachment_for_js', __NAMESPACE__ . '\filter_wp_prepare_attachment_for_js', 0, 3 );
+
+/**
+ * Returns the cached list of year/month pairs with attachments on the media site.
+ *
+ * Returns fresh `stdClass` objects on every call so callers like `wp_enqueue_media()`
+ * that attach localized `text` properties cannot mutate cached entries.
+ *
+ * @return \stdClass[] Array of objects with `year` and `month` properties.
+ */
+function get_media_site_attachment_months(): array {
+	$fetch = static function () {
+		$last_changed = str_replace( ' ', ':', wp_cache_get_last_changed( 'posts' ) );
+		$cache_key    = 'media_library_months_with_files:' . $last_changed;
+		$found        = false;
+		$cached       = wp_cache_get( $cache_key, CACHE_GROUP, false, $found );
+
+		if ( ! $found || ! is_array( $cached ) ) {
+			global $wpdb;
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches wp_enqueue_media() month lookup; cached per media-site posts last_changed.
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month
+					FROM {$wpdb->posts}
+					WHERE post_type = %s
+					ORDER BY post_date DESC",
+					'attachment'
+				)
+			);
+
+			$cached = [];
+			foreach ( (array) $rows as $row ) {
+				$cached[] = [
+					'year'  => $row->year,
+					'month' => $row->month,
+				];
+			}
+
+			wp_cache_set( $cache_key, $cached, CACHE_GROUP );
+		}
+
+		$months = [];
+		foreach ( $cached as $row ) {
+			$months[] = (object) $row;
+		}
+
+		return $months;
+	};
+
+	if ( get_current_blog_id() === get_site_id() ) {
+		return $fetch();
+	}
+
+	return with_media_site( $fetch );
+}
+
+/**
+ * Returns whether the media site has at least one attachment matching a MIME prefix.
+ *
+ * @param string $mime_prefix MIME type prefix such as `audio` or `video`.
+ * @return bool Whether a matching attachment exists on the media site.
+ */
+function media_site_has_attachment_mime_prefix( string $mime_prefix ): bool {
+	$fetch = static function () use ( $mime_prefix ) {
+		$last_changed = str_replace( ' ', ':', wp_cache_get_last_changed( 'posts' ) );
+		$cache_key    = 'media_library_has_' . $mime_prefix . ':' . $last_changed;
+		$found        = false;
+		$cached       = wp_cache_get( $cache_key, CACHE_GROUP, false, $found );
+
+		if ( ! $found ) {
+			global $wpdb;
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches wp_enqueue_media() playlist existence query; cached per media-site posts last_changed.
+			$has_attachment = (bool) $wpdb->get_var(
+				$wpdb->prepare(
+					"SELECT ID
+					FROM {$wpdb->posts}
+					WHERE post_type = %s
+					AND post_mime_type LIKE %s
+					LIMIT 1",
+					'attachment',
+					$wpdb->esc_like( $mime_prefix ) . '%'
+				)
+			);
+
+			$cached = $has_attachment ? 1 : 0;
+			wp_cache_set( $cache_key, $cached, CACHE_GROUP );
+		}
+
+		return (bool) $cached;
+	};
+
+	if ( get_current_blog_id() === get_site_id() ) {
+		return $fetch();
+	}
+
+	return with_media_site( $fetch );
+}
+
+/**
+ * Filters the media modal month dropdown list on non-media sites.
+ *
+ * Hooked late so callbacks at default priority can supply a precomputed list without
+ * triggering a media-site query, while higher-priority callbacks can still override it.
+ *
+ * @param \stdClass[]|null $months Precomputed month objects, or null for default lookup.
+ * @return \stdClass[]|null Month objects from the media site, or existing array/value.
+ */
+function filter_media_library_months_with_files( $months ) {
+	if ( is_media_site() || is_array( $months ) ) {
+		return $months;
+	}
+
+	return get_media_site_attachment_months();
+}
+add_filter( 'media_library_months_with_files', __NAMESPACE__ . '\filter_media_library_months_with_files', 999 );
+
+/**
+ * Filters the audio playlist existence check on non-media sites when core is asked to query.
+ *
+ * @param bool|null $show Whether to show the audio playlist button, or null to run an existence query.
+ * @return bool|null Cached media-site existence result when null, otherwise the original value.
+ */
+function filter_media_library_show_audio_playlist( $show ) {
+	if ( is_media_site() || null !== $show ) {
+		return $show;
+	}
+
+	return media_site_has_attachment_mime_prefix( 'audio' );
+}
+add_filter( 'media_library_show_audio_playlist', __NAMESPACE__ . '\filter_media_library_show_audio_playlist', 999 );
+
+/**
+ * Filters the video playlist existence check on non-media sites when core is asked to query.
+ *
+ * @param bool|null $show Whether to show the video playlist button, or null to run an existence query.
+ * @return bool|null Cached media-site existence result when null, otherwise the original value.
+ */
+function filter_media_library_show_video_playlist( $show ) {
+	if ( is_media_site() || null !== $show ) {
+		return $show;
+	}
+
+	return media_site_has_attachment_mime_prefix( 'video' );
+}
+add_filter( 'media_library_show_video_playlist', __NAMESPACE__ . '\filter_media_library_show_video_playlist', 999 );

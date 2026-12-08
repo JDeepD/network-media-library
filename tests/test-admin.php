@@ -185,6 +185,244 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Month dropdown results come from the media site, are cached, ignore local writes, and invalidate on media writes.
+	 */
+	public function test_media_library_months_with_files_uses_cached_media_site_data() {
+		global $wpdb;
+
+		// Create a local attachment in a distinct month that must not appear.
+		self::factory()->attachment->create_object(
+			[
+				'file'           => 'local-2020.jpg',
+				'post_mime_type' => 'image/jpeg',
+				'post_date'      => '2020-01-15 10:00:00',
+			]
+		);
+
+		$this->create_media_attachment(
+			[
+				'file'      => 'media-2024-03.jpg',
+				'post_date' => '2024-03-10 10:00:00',
+			]
+		);
+
+		$months = apply_filters( 'media_library_months_with_files', null );
+
+		$this->assertIsArray( $months );
+		$this->assertCount( 1, $months );
+		$this->assertSame( 2024, (int) $months[0]->year );
+		$this->assertSame( 3, (int) $months[0]->month );
+
+		// Simulate wp_enqueue_media() mutating ->text on returned objects.
+		$months[0]->text = 'Mutated Label';
+
+		// Creating a local post must not invalidate the media site's cache.
+		self::factory()->post->create( [ 'post_title' => 'Local Post' ] );
+
+		$queries_before = $wpdb->num_queries;
+		$cached_months  = apply_filters( 'media_library_months_with_files', null );
+
+		$this->assertSame( $queries_before, $wpdb->num_queries );
+		$this->assertCount( 1, $cached_months );
+		$this->assertFalse( property_exists( $cached_months[0], 'text' ) );
+
+		// Adding a media-site attachment in another month invalidates the cache.
+		$this->create_media_attachment(
+			[
+				'file'      => 'media-2025-07.jpg',
+				'post_date' => '2025-07-20 10:00:00',
+			]
+		);
+
+		$updated_months = apply_filters( 'media_library_months_with_files', null );
+
+		$this->assertCount( 2, $updated_months );
+		$this->assertSame( 2025, (int) $updated_months[0]->year );
+		$this->assertSame( 7, (int) $updated_months[0]->month );
+		$this->assertSame( 2024, (int) $updated_months[1]->year );
+		$this->assertSame( 3, (int) $updated_months[1]->month );
+	}
+
+	/**
+	 * An empty media site caches an empty months array without re-querying.
+	 */
+	public function test_media_library_months_with_files_caches_empty_result() {
+		global $wpdb;
+
+		$first = apply_filters( 'media_library_months_with_files', null );
+		$this->assertSame( [], $first );
+
+		$queries_before = $wpdb->num_queries;
+		$second         = apply_filters( 'media_library_months_with_files', null );
+
+		$this->assertSame( [], $second );
+		$this->assertSame( $queries_before, $wpdb->num_queries );
+	}
+
+	/**
+	 * Third-party callbacks can precompute or override media_library_months_with_files.
+	 */
+	public function test_media_library_months_with_files_remains_overridable() {
+		global $wpdb;
+
+		$custom      = [
+			(object) [
+				'year'  => '2026',
+				'month' => '11',
+			],
+		];
+		$precompute  = static function () use ( $custom ) {
+			return $custom;
+		};
+		$override    = [
+			(object) [
+				'year'  => '2023',
+				'month' => '5',
+			],
+		];
+		$late_filter = static function () use ( $override ) {
+			return $override;
+		};
+
+		add_filter( 'media_library_months_with_files', $precompute, 10 );
+		try {
+			$queries_before = $wpdb->num_queries;
+			$result         = apply_filters( 'media_library_months_with_files', null );
+			$this->assertSame( $custom, $result );
+			$this->assertSame( $queries_before, $wpdb->num_queries );
+		} finally {
+			remove_filter( 'media_library_months_with_files', $precompute, 10 );
+		}
+
+		add_filter( 'media_library_months_with_files', $late_filter, 1000 );
+		try {
+			$this->assertSame( $override, apply_filters( 'media_library_months_with_files', null ) );
+		} finally {
+			remove_filter( 'media_library_months_with_files', $late_filter, 1000 );
+		}
+	}
+
+	/**
+	 * Playlist existence filters preserve explicit booleans and query/cache on the media site when null.
+	 */
+	public function test_media_library_playlist_filters_use_cached_media_site_existence() {
+		global $wpdb;
+
+		// Local audio exists, media site audio does not; media site video exists, local video does not.
+		self::factory()->attachment->create_object(
+			[
+				'file'           => 'local-audio.mp3',
+				'post_mime_type' => 'audio/mpeg',
+			]
+		);
+		$this->create_media_attachment(
+			[
+				'file'           => 'media-video.mp4',
+				'post_mime_type' => 'video/mp4',
+			]
+		);
+
+		// Default true and explicit false stay intact without running queries.
+		$queries_before = $wpdb->num_queries;
+		$this->assertTrue( apply_filters( 'media_library_show_audio_playlist', true ) );
+		$this->assertFalse( apply_filters( 'media_library_show_video_playlist', false ) );
+		$this->assertSame( $queries_before, $wpdb->num_queries );
+
+		// Returning null at default priority opts into the existence check against the media site.
+		add_filter( 'media_library_show_audio_playlist', '__return_null', 10 );
+		add_filter( 'media_library_show_video_playlist', '__return_null', 10 );
+		try {
+			$this->assertFalse( apply_filters( 'media_library_show_audio_playlist', true ) );
+			$this->assertTrue( apply_filters( 'media_library_show_video_playlist', true ) );
+
+			// Both false and true outcomes are cached.
+			$queries_before = $wpdb->num_queries;
+			$this->assertFalse( apply_filters( 'media_library_show_audio_playlist', true ) );
+			$this->assertTrue( apply_filters( 'media_library_show_video_playlist', true ) );
+			$this->assertSame( $queries_before, $wpdb->num_queries );
+
+			// Uploading an audio file on the media site invalidates the cached false result.
+			$this->create_media_attachment(
+				[
+					'file'           => 'media-audio.mp3',
+					'post_mime_type' => 'audio/mpeg',
+				]
+			);
+
+			$this->assertTrue( apply_filters( 'media_library_show_audio_playlist', true ) );
+		} finally {
+			remove_filter( 'media_library_show_audio_playlist', '__return_null', 10 );
+			remove_filter( 'media_library_show_video_playlist', '__return_null', 10 );
+		}
+	}
+
+	/**
+	 * Enqueuing media populates months and playlist counts from the media site on content sites.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_wp_enqueue_media_uses_media_site_months_and_playlist_counts() {
+		self::factory()->attachment->create_object(
+			[
+				'file'           => 'local-audio.mp3',
+				'post_mime_type' => 'audio/mpeg',
+				'post_date'      => '2021-02-01 00:00:00',
+			]
+		);
+		$this->create_media_attachment(
+			[
+				'file'           => 'media-video.mp4',
+				'post_mime_type' => 'video/mp4',
+				'post_date'      => '2024-09-01 00:00:00',
+			]
+		);
+
+		$captured = null;
+		$capture  = static function ( $settings ) use ( &$captured ) {
+			$captured = $settings;
+			return $settings;
+		};
+
+		add_filter( 'media_library_show_audio_playlist', '__return_null' );
+		add_filter( 'media_library_show_video_playlist', '__return_null' );
+		add_filter( 'media_view_settings', $capture );
+		try {
+			wp_enqueue_media();
+		} finally {
+			remove_filter( 'media_library_show_audio_playlist', '__return_null' );
+			remove_filter( 'media_library_show_video_playlist', '__return_null' );
+			remove_filter( 'media_view_settings', $capture );
+		}
+
+		$this->assertIsArray( $captured );
+		$this->assertCount( 1, $captured['months'] );
+		$this->assertSame( 2024, (int) $captured['months'][0]->year );
+		$this->assertSame( 9, (int) $captured['months'][0]->month );
+		$this->assertSame( 0, $captured['attachmentCounts']['audio'] );
+		$this->assertSame( 1, $captured['attachmentCounts']['video'] );
+	}
+
+	/**
+	 * Month and playlist filters leave core defaults untouched on the media site itself.
+	 */
+	public function test_media_library_modal_filters_are_unchanged_on_media_site() {
+		$results = $this->as_media_site_request(
+			static function () {
+				return [
+					'months' => apply_filters( 'media_library_months_with_files', null ),
+					'audio'  => apply_filters( 'media_library_show_audio_playlist', null ),
+					'video'  => apply_filters( 'media_library_show_video_playlist', null ),
+				];
+			}
+		);
+
+		$this->assertNull( $results['months'] );
+		$this->assertNull( $results['audio'] );
+		$this->assertNull( $results['video'] );
+	}
+
+	/**
 	 * Creates an attachment record on the media site.
 	 *
 	 * @param array $args Optional attachment arguments.
