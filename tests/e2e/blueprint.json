@@ -1,0 +1,56 @@
+{
+  "$schema": "https://playground.wordpress.net/blueprint-schema.json",
+  "preferredVersions": {
+    "php": "8.3",
+    "wp": "7.0.9"
+  },
+  "login": false,
+  "steps": [
+    {
+      "step": "defineWpConfigConsts",
+      "method": "rewrite-wp-config",
+      "consts": {
+        "MEDIA_TRASH": true,
+        "EMPTY_TRASH_DAYS": 30,
+        "WP_CONTENT_URL": "http://127.0.0.1:9420/wp-content"
+      }
+    },
+    { "step": "enableMultisite" },
+    {
+      "step": "wp-cli",
+      "command": "wp site create --slug=media --title='Media Library'"
+    },
+    {
+      "step": "wp-cli",
+      "command": "wp site create --slug=news --title='News'"
+    },
+    {
+      "step": "runPHP",
+      "code": "<?php $dir = '/wordpress/wp-content/mu-plugins'; if (!is_dir($dir)) { mkdir($dir); } if (!copy('/wordpress/wp-content/plugins/network-media-library-extended/tests/e2e/test-mu-plugin.php', $dir . '/nml-e2e.php')) { throw new RuntimeException('Could not load the test mu-plugin'); }"
+    },
+    {
+      "step": "installPlugin",
+      "pluginData": {
+        "resource": "url",
+        "url": "https://downloads.wordpress.org/plugin/secure-custom-fields.6.9.10.zip"
+      },
+      "options": { "activate": false }
+    },
+    {
+      "step": "installPlugin",
+      "pluginData": {
+        "resource": "url",
+        "url": "https://downloads.wordpress.org/plugin/classic-editor.1.6.7.zip"
+      },
+      "options": { "activate": false }
+    },
+    {
+      "step": "wp-cli",
+      "command": "wp plugin activate network-media-library-extended secure-custom-fields classic-editor --network"
+    },
+    {
+      "step": "wp-cli",
+      "command": "wp eval \"require ABSPATH . 'wp-content/plugins/network-media-library-extended/tests/e2e/seed.php';\""
+    }
+  ]
+}
