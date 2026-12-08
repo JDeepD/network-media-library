@@ -60,8 +60,8 @@
 			}
 		},
 		{
-			"step": "wp-cli",
-			"command": "wp plugin activate network-media-library-extended --network"
+			"step": "runPHP",
+			"code": "<?php\nrequire '/wordpress/wp-load.php';\nrequire_once ABSPATH . 'wp-admin/includes/plugin.php';\n\n// WP-CLI's plugin commands can't load the admin context in the browser, so activate directly.\n$result = activate_plugin( 'network-media-library-extended/network-media-library.php', '', true );\nif ( is_wp_error( $result ) ) {\n\tthrow new Exception( $result->get_error_message() );\n}\n"
 		},
 		{
 			"step": "login"
