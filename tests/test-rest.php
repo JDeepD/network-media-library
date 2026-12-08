@@ -7,8 +7,10 @@
 
 namespace Network_Media_Library\Tests;
 
+use RuntimeException;
+use Spy_REST_Server;
 use WP_REST_Request;
-use WP_REST_Server;
+use function Network_Media_Library\with_media_site;
 
 /**
  * REST media tests.
@@ -16,25 +18,235 @@ use WP_REST_Server;
 class Test_REST extends Multisite_Test_Case {
 
 	/**
-	 * A real REST media request switches and clears the local parent post.
+	 * Initializes a REST server and its filters for each test.
+	 */
+	public function set_up() {
+		parent::set_up();
+		$GLOBALS['wp_rest_server'] = new Spy_REST_Server();
+		do_action( 'rest_api_init', $GLOBALS['wp_rest_server'] );
+	}
+
+	/**
+	 * Discards the test's REST routes.
+	 */
+	public function tear_down() {
+		$GLOBALS['wp_rest_server'] = null;
+		parent::tear_down();
+	}
+
+	/**
+	 * Media callbacks receive the media context without leaking it to their caller.
 	 *
 	 * @runInSeparateProcess
 	 * @preserveGlobalState disabled
 	 */
-	public function test_media_route_pre_dispatch_switches_to_media_site() {
+	public function test_media_request_restores_blog_after_dispatch() {
 		define( 'REST_REQUEST', true );
 
-		$request = new WP_REST_Request( 'GET', '/wp/v2/media' );
-		$request->set_query_params( [ 'post' => 123 ] );
+		list( $id, $url ) = $this->create_media_image();
+		$request          = new WP_REST_Request( 'GET', '/wp/v2/media/' . $id );
+		$request->set_query_params( [ '_fields' => 'source_url' ] );
+		$response = rest_do_request( $request );
 
-		$result = apply_filters( 'rest_pre_dispatch', null, new WP_REST_Server(), $request );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( $url, $response->get_data()['source_url'] );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+	}
+
+	/**
+	 * Similar route names stay local and unknown media routes leave the blog alone.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_only_registered_media_routes_switch() {
+		define( 'REST_REQUEST', true );
+		$this->register_context_route( 'wp/v2', '/media-extra' );
+
+		$request = new WP_REST_Request( 'GET', '/wp/v2/media-extra' );
+		$request->set_query_params( [ 'post' => 123 ] );
+		$response = rest_do_request( $request );
+
+		$this->assertSame( [ $this->content_site_id, 123 ], $response->get_data() );
+
+		$response = rest_do_request( '/wp/v2/media/no-such-route' );
+		$this->assertSame( 404, $response->get_status() );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+	}
+
+	/**
+	 * Configured media routes work in-process and clear the local parent ID.
+	 */
+	public function test_configured_media_routes_switch_for_internal_requests() {
+		$this->register_context_route( 'nml-test/v1', '/media/item' );
+		$this->register_context_route( 'regenerate-thumbnails/v1', '/regenerate/(?P<id>[\d]+)' );
+
+		$add_route = static function ( array $routes ) {
+			$routes[] = '/nml-test/v1/media/';
+			return $routes;
+		};
+
+		add_filter( 'network-media-library/rest_routes', $add_route );
+		try {
+			foreach ( [ '/nml-test/v1/media/item', '/regenerate-thumbnails/v1/regenerate/42' ] as $route ) {
+				$request = new WP_REST_Request( 'GET', $route );
+				$request->set_query_params(
+					[
+						'post'    => 123,
+						'site_id' => $this->media_site_id,
+					]
+				);
+				$response = rest_do_request( $request );
+
+				$this->assertSame( [ $this->media_site_id, null ], $response->get_data() );
+				$this->assertSame( $this->content_site_id, get_current_blog_id() );
+			}
+		} finally {
+			remove_filter( 'network-media-library/rest_routes', $add_route );
+		}
+	}
+
+	/**
+	 * An exception from a media endpoint restores the caller's blog.
+	 */
+	public function test_media_callback_exception_restores_blog() {
+		register_rest_route(
+			'wp/v2',
+			'/media/test-exception',
+			[
+				'methods'             => 'GET',
+				'permission_callback' => '__return_true',
+				'callback'            => function () {
+					$this->assertSame( $this->media_site_id, get_current_blog_id() );
+					throw new RuntimeException( 'REST test callback failed.' );
+				},
+			]
+		);
 
 		try {
-			$this->assertSame( $this->media_site_id, get_current_blog_id() );
-			$this->assertNull( $request->get_param( 'post' ) );
-			$this->assertNull( $result );
-		} finally {
-			restore_current_blog();
+			rest_do_request( '/wp/v2/media/test-exception' );
+			$this->fail( 'The callback did not throw.' );
+		} catch ( RuntimeException $exception ) {
+			$this->assertSame( 'REST test callback failed.', $exception->getMessage() );
 		}
+
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+	}
+
+	/**
+	 * Batch media permissions and callbacks use the same context as direct requests.
+	 */
+	public function test_media_batch_request_restores_blog_before_next_item() {
+		$this->register_context_route( 'wp/v2', '/media/test-context', $this->media_site_id );
+		$this->register_context_route( 'nml-test/v1', '/context' );
+
+		$request = new WP_REST_Request( 'POST', '/batch/v1' );
+		$request->set_body_params(
+			[
+				'requests' => [
+					[
+						'path'   => '/wp/v2/media/test-context?post=123',
+						'method' => 'POST',
+					],
+					[
+						'path'   => '/nml-test/v1/context?post=123',
+						'method' => 'POST',
+					],
+				],
+			]
+		);
+
+		$response = rest_do_request( $request );
+		$this->assertSame( 207, $response->get_status() );
+		list( $media, $local ) = $response->get_data()['responses'];
+
+		$this->assertSame( [ $this->media_site_id, null ], $media['body'] );
+		$this->assertStringContainsString( 'POST', $media['headers']['Allow'] );
+		$this->assertSame( [ $this->content_site_id, '123' ], $local['body'] );
+	}
+
+	/**
+	 * Requests originating on the media site keep their local parent.
+	 */
+	public function test_request_originating_on_media_site_keeps_parent_post() {
+		$this->register_context_route( 'wp/v2', '/media/test-context', $this->media_site_id );
+		$request = new WP_REST_Request( 'GET', '/wp/v2/media/test-context' );
+		$request->set_query_params( [ 'post' => 123 ] );
+
+		$response = with_media_site(
+			function () use ( $request ) {
+				$original_site = $GLOBALS['current_blog'];
+
+				// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate a request bootstrapped on the media site.
+				$GLOBALS['current_blog'] = get_site( $this->media_site_id );
+				try {
+					return rest_do_request( $request );
+				} finally {
+					// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Reset the original site fixture.
+					$GLOBALS['current_blog'] = $original_site;
+				}
+			}
+		);
+
+		$this->assertSame( [ $this->media_site_id, 123 ], $response->get_data() );
+	}
+
+	/**
+	 * Registers a site-sensitive endpoint that can participate in a REST batch.
+	 *
+	 * @param string   $route_namespace REST API namespace.
+	 * @param string   $route           REST API route.
+	 * @param int|null $permission_site Required site ID, or null for any site.
+	 */
+	private function register_context_route( string $route_namespace, string $route, $permission_site = null ) {
+		register_rest_route(
+			$route_namespace,
+			$route,
+			[
+				'methods'             => 'GET, POST',
+				'allow_batch'         => [ 'v1' => true ],
+				'permission_callback' => static function () use ( $permission_site ) {
+					return null === $permission_site || get_current_blog_id() === $permission_site;
+				},
+				'callback'            => static function ( WP_REST_Request $request ) {
+					return [ get_current_blog_id(), $request['post'] ];
+				},
+				'args'                => [
+					'site_id' => [
+						'validate_callback' => static function ( $site_id ) {
+							return get_current_blog_id() === (int) $site_id;
+						},
+					],
+				],
+			]
+		);
+	}
+
+	/**
+	 * Creates a featured image with a unique attachment ID on the media site.
+	 *
+	 * @param string $status The attachment status.
+	 * @return array The attachment ID and upload URL.
+	 */
+	private function create_media_image( string $status = 'inherit' ): array {
+		return with_media_site(
+			function () use ( $status ) {
+				$id = self::factory()->attachment->create(
+					[
+						'import_id'      => 1000,
+						'post_mime_type' => 'image/jpeg',
+						'post_status'    => $status,
+						'file'           => 'canola.jpg',
+					]
+				);
+				$this->assertIsInt( $id );
+				wp_update_attachment_metadata( $id, [
+					'width'  => 300,
+					'height' => 200,
+				] );
+
+				return [ $id, wp_get_attachment_url( $id ) ];
+			}
+		);
 	}
 }
