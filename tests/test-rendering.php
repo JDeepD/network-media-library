@@ -157,7 +157,180 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		$this->assertSame( 'Words.', trim( $excerpt ) );
 		$this->assertSame( 0, $tag_filter->get_call_count() );
-		$this->assertSame( 12, has_filter( 'the_content', 'Network_Media_Library\\filter_content_tags' ) );
+	}
+
+	/**
+	 * Calling wp_trim_excerpt() directly doesn't look up or filter the images it strips.
+	 */
+	public function test_direct_excerpt_trim_skips_content_images() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$post_id                     = self::factory()->post->create(
+			[
+				'post_content' => '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" /> Words.',
+				'post_excerpt' => '',
+			]
+		);
+		$switches                    = new \MockAction();
+		$tag_filter                  = new \MockAction();
+		$srcset_filter               = new \MockAction();
+
+		add_action( 'switch_blog', [ $switches, 'action' ] );
+		add_filter( 'wp_content_img_tag', [ $tag_filter, 'filter' ] );
+		add_filter( 'wp_img_tag_add_srcset_and_sizes_attr', [ $srcset_filter, 'filter' ] );
+		$excerpt = wp_trim_excerpt( '', $post_id );
+		remove_action( 'switch_blog', [ $switches, 'action' ] );
+
+		$this->assertSame( 'Words.', trim( $excerpt ) );
+		$this->assertSame( 0, $switches->get_call_count() );
+		$this->assertSame( 0, $tag_filter->get_call_count() );
+		$this->assertSame( 0, $srcset_filter->get_call_count() );
+		$this->assertSame( 12, has_filter( 'the_content', 'wp_filter_content_tags' ) );
+	}
+
+	/**
+	 * Core's content tag filter stays in place, so callbacks next to it keep their order.
+	 */
+	public function test_core_content_tags_filter_keeps_its_place() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$seen                        = '';
+		$after_core                  = static function ( $content ) use ( &$seen ) {
+			$seen = $content;
+
+			return $content;
+		};
+
+		foreach ( [ 'the_content', 'the_excerpt', 'widget_text_content', 'widget_block_content' ] as $hook ) {
+			$this->assertSame( 12, has_filter( $hook, 'wp_filter_content_tags' ), $hook );
+		}
+
+		add_filter( 'the_content', $after_core, 12 );
+		apply_filters( 'the_content', '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />' );
+
+		$this->assertStringContainsString( 'srcset="', $seen, 'A callback added after core at the same priority sees filtered images.' );
+	}
+
+	/**
+	 * Removing core's content tag filter late turns off media site image attributes too.
+	 */
+	public function test_removing_core_content_tags_filter_skips_media_images() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$switches                    = new \MockAction();
+
+		remove_filter( 'the_content', 'wp_filter_content_tags', 12 );
+		add_action( 'switch_blog', [ $switches, 'action' ] );
+		$html = apply_filters( 'the_content', '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />' );
+		remove_action( 'switch_blog', [ $switches, 'action' ] );
+
+		$this->assertStringNotContainsString( 'srcset=', $html );
+		$this->assertStringNotContainsString( 'width=', $html );
+		$this->assertSame( 0, $switches->get_call_count() );
+	}
+
+	/**
+	 * Adding core's content tag filter again late still filters each image once.
+	 */
+	public function test_re_adding_core_content_tags_filter_filters_images_once() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$tag_filter                  = new \MockAction();
+
+		remove_filter( 'the_content', 'wp_filter_content_tags', 12 );
+		add_filter( 'the_content', 'wp_filter_content_tags', 12 );
+		add_filter( 'wp_content_img_tag', [ $tag_filter, 'filter' ] );
+		$html = apply_filters( 'the_content', '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />' );
+
+		$this->assertSame( 1, $tag_filter->get_call_count() );
+		$this->assertSame( 1, substr_count( $html, 'srcset="' ) );
+		$this->assertStringContainsString( esc_url( $this->get_media_image_url( $attachment_id, 'medium' ) ) . ' 300w', $html );
+	}
+
+	/**
+	 * In mixed content, tag hooks run once per image on the content site, in document order.
+	 *
+	 * Only the attachment lookups of media site images run on the media site.
+	 */
+	public function test_mixed_content_runs_tag_hooks_on_the_content_site() {
+		list( $media_id, $media_url )    = $this->create_media_image();
+		list( $local_id, $local_url )    = $this->create_local_image( $media_id );
+		$media_medium_url                = $this->get_media_image_url( $media_id, 'medium' );
+		$is_media_site_attachment_filter = static function ( $is_media, $attachment_id ) use ( $local_id ) {
+			return $local_id === $attachment_id ? false : $is_media;
+		};
+		$srcset_calls                    = [];
+		$srcset_filter                   = static function ( $add, $image, $context, $attachment_id ) use ( $local_id, &$srcset_calls ) {
+			$srcset_calls[] = [ get_current_blog_id(), $attachment_id, $context ];
+
+			// Turn off srcset for the local image.
+			return $local_id === $attachment_id ? false : $add;
+		};
+		$tag_calls                       = [];
+		$tag_filter                      = static function ( $image, $context, $attachment_id ) use ( &$tag_calls ) {
+			$tag_calls[] = [ get_current_blog_id(), $attachment_id, $context ];
+
+			return $image;
+		};
+		$loading_calls                   = [];
+		$loading_filter                  = static function ( $pre, $tag_name ) use ( &$loading_calls ) {
+			$loading_calls[] = [ get_current_blog_id(), $tag_name ];
+
+			return $pre;
+		};
+
+		add_filter( 'network-media-library/is_media_site_attachment', $is_media_site_attachment_filter, 10, 2 );
+		add_filter( 'wp_img_tag_add_srcset_and_sizes_attr', $srcset_filter, 10, 4 );
+		add_filter( 'wp_content_img_tag', $tag_filter, 10, 3 );
+		add_filter( 'pre_wp_get_loading_optimization_attributes', $loading_filter, 10, 2 );
+		$local_medium_url = wp_get_attachment_image_url( $local_id, 'medium' );
+		$html             = apply_filters(
+			'the_content',
+			'<p><img src="' . esc_url( $local_url ) . '" alt="" class="wp-image-' . $local_id . '" /></p>' .
+			'<p><img src="' . esc_url( $media_url ) . '" alt="" class="wp-image-' . $media_id . '" /></p>' .
+			'<p><iframe src="https://example.org/" width="560" height="315"></iframe></p>'
+		);
+		remove_filter( 'network-media-library/is_media_site_attachment', $is_media_site_attachment_filter, 10 );
+
+		$this->assertSame(
+			[
+				[ $this->media_site_id, $media_id, 'the_content' ],
+				[ $this->content_site_id, $local_id, 'the_content' ],
+			],
+			$srcset_calls,
+			'Each image is asked once, by the site that stores it.'
+		);
+		$this->assertSame(
+			[
+				[ $this->content_site_id, $local_id, 'the_content' ],
+				[ $this->content_site_id, $media_id, 'the_content' ],
+			],
+			$tag_calls
+		);
+		$this->assertSame(
+			[
+				[ $this->content_site_id, 'img' ],
+				[ $this->content_site_id, 'img' ],
+				[ $this->content_site_id, 'iframe' ],
+			],
+			$loading_calls
+		);
+		$this->assertStringNotContainsString( esc_url( $local_medium_url ), $html );
+		$this->assertStringContainsString( esc_url( $media_medium_url ) . ' 300w', $html );
+		$this->assertSame( 2, substr_count( $html, 'width="640" height="480"' ), 'Both images get their width and height.' );
+	}
+
+	/**
+	 * Themes that call wp_filter_content_tags() directly can add media site image attributes first.
+	 */
+	public function test_add_media_image_attributes_for_direct_content_tag_filtering() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$medium_url                  = $this->get_media_image_url( $attachment_id, 'medium' );
+		$image                       = '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />';
+
+		$without = wp_filter_content_tags( $image, 'template' );
+		$with    = wp_filter_content_tags( add_media_image_attributes( $image, 'template' ), 'template' );
+
+		$this->assertStringNotContainsString( 'srcset=', $without, 'Core finds no attachment on the content site.' );
+		$this->assertStringContainsString( esc_url( $medium_url ) . ' 300w', $with );
+		$this->assertStringContainsString( 'width="640" height="480"', $with );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
 	}
 
 	/**

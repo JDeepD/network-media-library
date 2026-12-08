@@ -536,139 +536,128 @@ function filter_post_gallery( string $output, array $attr, int $instance ): stri
 add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
 
 /**
- * Filters img and iframe tags in content, using the network media library site for its images.
+ * Adds width, height, srcset and sizes attributes to content images from the network media library site.
  *
- * This replaces core's `wp_filter_content_tags()` callback. Images with a `wp-image-{ID}` class that refers to the
- * media site get their width, height, srcset and sizes from the media site, with one switch for the whole content.
- * Images the `network-media-library/is_media_site_attachment` filter marks as local get theirs from the local site.
+ * Core's `wp_filter_content_tags()` looks up each `wp-image-{ID}` image on the current site, where an attachment from
+ * the media site doesn't exist. This runs core's width and height, and srcset and sizes steps for those images on the
+ * media site, with one switch for the content and one query for their attachments. Core's filter then finds these
+ * attributes in place and skips the steps, and adds the loading attributes and runs `wp_content_img_tag` for every
+ * image on the current site, in document order. Images that the `network-media-library/is_media_site_attachment`
+ * filter marks as local are left to core.
  *
- * @param string      $content The HTML content to be filtered.
- * @param string|null $context Optional. Additional context to pass to the filters. Defaults to the current filter.
- * @return string Converted content with images modified.
+ * The plugin runs this on the content hooks just before core's filter. Code that calls `wp_filter_content_tags()`
+ * directly can call this first, with the same context.
+ *
+ * @param string      $content The HTML content.
+ * @param string|null $context Optional. Context passed to core's filters. Defaults to the current filter.
+ * @return string The content with the attributes added to media site images.
  */
-function filter_content_tags( $content, $context = null ) {
+function add_media_image_attributes( $content, $context = null ) {
 	if ( null === $context ) {
 		$context = current_filter();
 	}
 
-	/*
-	 * wp_trim_excerpt() unhooks wp_filter_content_tags() and do_blocks() while it renders content for an excerpt,
-	 * because the excerpt strips the tags. It can't unhook this replacement, so skip that run in the same way.
-	 */
-	if ( 'the_content' === $context && doing_filter( 'get_the_excerpt' ) && false === has_filter( 'the_content', 'do_blocks' ) ) {
+	if ( is_media_site() || get_site_id() === get_current_blog_id() || ! is_string( $content ) || false === strpos( $content, 'wp-image-' ) || ! preg_match_all( '/<img\s[^>]+>/', $content, $matches ) ) {
 		return $content;
 	}
 
-	if ( is_media_site() || get_site_id() === get_current_blog_id() || ! is_string( $content ) || ! preg_match_all( '/<img\s[^>]+>/', $content, $matches ) ) {
-		return wp_filter_content_tags( $content, $context );
-	}
-
-	$local_images     = [];
-	$has_media_images = false;
+	$images = [];
 
 	foreach ( $matches[0] as $image ) {
-		$attachment_id = preg_match( '/wp-image-([0-9]+)/i', $image, $class_id ) ? absint( $class_id[1] ) : 0;
-
-		if ( ! $attachment_id ) {
+		if ( ! preg_match( '/wp-image-([0-9]+)/i', $image, $class_id ) ) {
 			continue;
 		}
 
-		if ( is_media_site_attachment( $attachment_id ) ) {
-			$has_media_images = true;
-		} else {
-			$local_images[ $image ] = $attachment_id;
+		$attachment_id = absint( $class_id[1] );
+		$add_size      = ( false === strpos( $image, ' width=' ) && false === strpos( $image, ' height=' ) );
+		$add_srcset    = ( false === strpos( $image, ' srcset=' ) );
+
+		if ( ( $add_size || $add_srcset ) && is_media_site_attachment( $attachment_id ) ) {
+			$images[ $image ] = $attachment_id;
 		}
 	}
 
-	if ( ! $has_media_images ) {
-		return wp_filter_content_tags( $content, $context );
+	if ( ! $images ) {
+		return $content;
 	}
 
-	if ( $local_images ) {
-		$content = add_local_image_attributes( $content, $context, $local_images );
-	}
+	$filtered_images = with_media_site(
+		static function () use ( $images, $context ) {
+			$attachment_ids = array_unique( array_values( $images ) );
 
-	return with_media_site(
-		static function () use ( $content, $context, $local_images ) {
-			if ( ! $local_images ) {
-				return wp_filter_content_tags( $content, $context );
+			if ( count( $attachment_ids ) > 1 ) {
+				_prime_post_caches( $attachment_ids, false, true );
 			}
 
-			// Don't look up local images on the media site, where their IDs belong to other attachments.
-			$skip_local_images = static function ( $add, $image, $context, $attachment_id ) use ( $local_images ) {
-				return in_array( $attachment_id, $local_images, true ) ? false : $add;
-			};
+			$filtered_images = [];
 
-			add_filter( 'wp_img_tag_add_width_and_height_attr', $skip_local_images, PHP_INT_MAX, 4 );
-			add_filter( 'wp_img_tag_add_srcset_and_sizes_attr', $skip_local_images, PHP_INT_MAX, 4 );
+			foreach ( $images as $image => $attachment_id ) {
+				$filtered_image = $image;
 
-			try {
-				return wp_filter_content_tags( $content, $context );
-			} finally {
-				remove_filter( 'wp_img_tag_add_width_and_height_attr', $skip_local_images, PHP_INT_MAX );
-				remove_filter( 'wp_img_tag_add_srcset_and_sizes_attr', $skip_local_images, PHP_INT_MAX );
+				if ( false === strpos( $filtered_image, ' width=' ) && false === strpos( $filtered_image, ' height=' ) ) {
+					$filtered_image = wp_img_tag_add_width_and_height_attr( $filtered_image, $context, $attachment_id );
+				}
+
+				if ( false === strpos( $filtered_image, ' srcset=' ) ) {
+					$filtered_image = wp_img_tag_add_srcset_and_sizes_attr( $filtered_image, $context, $attachment_id );
+				}
+
+				if ( $filtered_image !== $image ) {
+					$filtered_images[ $image ] = $filtered_image;
+				}
 			}
+
+			return $filtered_images;
 		}
 	);
+
+	return $filtered_images ? strtr( $content, $filtered_images ) : $content;
 }
 
 /**
- * Adds width, height, srcset and sizes attributes to images stored on the local site, as core does.
+ * Adds attributes to media site images in content just before core's `wp_filter_content_tags()` filters it.
  *
- * @param string $content The HTML content.
- * @param string $context Additional context to pass to the filters.
- * @param int[]  $images  Attachment IDs of local images, keyed by img tag.
- * @return string Content with the local images modified.
+ * This runs at priority 11, before core's filter at 12, and only while core's filter is hooked on the same hook. So
+ * removing core's filter, as `wp_trim_excerpt()` does while it builds an excerpt, turns this off too.
+ *
+ * @param string $content The content.
+ * @return string The content with the attributes added to media site images.
  */
-function add_local_image_attributes( string $content, $context, array $images ): string {
-	$attachment_ids = array_unique( array_values( $images ) );
+function filter_content_media_images( $content ) {
+	$hook = current_filter();
 
-	if ( count( $attachment_ids ) > 1 ) {
-		_prime_post_caches( $attachment_ids, false, true );
+	if ( false === has_filter( $hook, 'wp_filter_content_tags' ) ) {
+		return $content;
 	}
 
-	foreach ( $images as $image => $attachment_id ) {
-		$filtered_image = $image;
-
-		if ( false === strpos( $filtered_image, ' width=' ) && false === strpos( $filtered_image, ' height=' ) ) {
-			$filtered_image = wp_img_tag_add_width_and_height_attr( $filtered_image, $context, $attachment_id );
-		}
-
-		if ( false === strpos( $filtered_image, ' srcset=' ) ) {
-			$filtered_image = wp_img_tag_add_srcset_and_sizes_attr( $filtered_image, $context, $attachment_id );
-		}
-
-		if ( $filtered_image !== $image ) {
-			$content = str_replace( $image, $filtered_image, $content );
-		}
-	}
-
-	return $content;
+	return add_media_image_attributes( $content, $hook );
 }
+foreach ( [ 'the_content', 'the_excerpt', 'widget_text_content', 'widget_block_content' ] as $content_hook ) {
+	add_filter( $content_hook, __NAMESPACE__ . '\filter_content_media_images', 11 );
+}
+unset( $content_hook );
 
 /**
- * Replaces core's `wp_filter_content_tags()` callback with `filter_content_tags()` at the same priority.
+ * Stops core from looking up a content image from the network media library site on the current site.
  *
- * This runs late so that a theme or plugin which removes core's callback while loading keeps it removed. To turn
- * off content image filtering after this, remove `Network_Media_Library\filter_content_tags` instead.
+ * `add_media_image_attributes()` adds these attributes on the media site. When it couldn't, the current site has no
+ * such attachment, or an unrelated one with the same ID.
+ *
+ * @param bool   $add           Whether to add the attributes.
+ * @param string $image         The HTML `img` tag.
+ * @param string $context       Additional context.
+ * @param int    $attachment_id The image attachment ID.
+ * @return bool Whether to add the attributes.
  */
-function replace_content_tags_filter() {
-	foreach ( [ 'the_content', 'the_excerpt', 'widget_text_content', 'widget_block_content' ] as $hook ) {
-		$priority = has_filter( $hook, 'wp_filter_content_tags' );
-
-		if ( false === $priority ) {
-			continue;
-		}
-
-		remove_filter( $hook, 'wp_filter_content_tags', $priority );
-		add_filter( $hook, __NAMESPACE__ . '\filter_content_tags', $priority );
+function skip_local_image_lookup( $add, $image, $context, $attachment_id ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the filter callback signature.
+	if ( true === $add && should_switch_for_attachment( $attachment_id ) ) {
+		return false;
 	}
+
+	return $add;
 }
-if ( did_action( 'wp_loaded' ) ) {
-	replace_content_tags_filter();
-} else {
-	add_action( 'wp_loaded', __NAMESPACE__ . '\replace_content_tags_filter' );
-}
+add_filter( 'wp_img_tag_add_width_and_height_attr', __NAMESPACE__ . '\skip_local_image_lookup', PHP_INT_MAX, 4 );
+add_filter( 'wp_img_tag_add_srcset_and_sizes_attr', __NAMESPACE__ . '\skip_local_image_lookup', PHP_INT_MAX, 4 );
 
 /**
  * Filters the custom logo output so a logo from the network media library site is shown.
