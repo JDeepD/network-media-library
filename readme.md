@@ -41,18 +41,30 @@ add_filter( 'network-media-library/is_media_site_attachment', function( $is_medi
 
 ## Template functions
 
-Some core functions look up an attachment on the current site before they run any filter, so they return `false` or the wrong data for an attachment on the media site: `wp_get_attachment_url()`, `wp_get_attachment_caption()`, `get_the_post_thumbnail_caption()`, `wp_attachment_is_image()`, `wp_attachment_is()`, `has_custom_logo()`, `wp_get_attachment_link()`, `wp_get_attachment_metadata()`, `get_attached_file()`, `wp_mime_type_icon()`, and `get_post()` or `get_post_meta()` for an attachment. A direct call to `wp_get_attachment_image()` gets the right `src` but no alt text, `srcset` or `sizes`.
+Some core functions look up an attachment on the current site before they run any filter, so they return `false` or the wrong data for an attachment on the media site: `wp_get_attachment_url()`, `wp_get_attachment_caption()`, `get_the_post_thumbnail_caption()`, `wp_attachment_is_image()`, `wp_attachment_is()`, `has_custom_logo()`, `wp_get_attachment_link()`, `wp_get_attachment_metadata()`, `get_attached_file()`, `wp_mime_type_icon()`, and `get_post()` or `get_post_meta()` for an attachment. A direct call to `wp_get_attachment_image()` gets the right `src` but no alt text, `srcset` or `sizes`. A direct call to `image_downsize()` for an attachment that has no image on the media site, such as a PDF without a preview, goes on to the current site and can return an unrelated image with the same ID.
 
 Use these functions instead, or call the core function inside `Network_Media_Library\with_media_site()`:
 
 * `Network_Media_Library\get_attachment_url( $attachment_id )`
-* `Network_Media_Library\get_attachment_caption( $attachment_id )`
+* `Network_Media_Library\get_attachment_caption( $attachment_id )`. For a featured image caption, read the thumbnail ID on the post's site first: `get_attachment_caption( get_post_thumbnail_id( $post ) )`. Calling `get_the_post_thumbnail_caption()` inside `with_media_site()` looks up the post on the media site.
 * `Network_Media_Library\attachment_is_image( $attachment_id )`
+* `Network_Media_Library\downsize_image( $attachment_id, $size )`
 * `Network_Media_Library\get_attachment_image( $attachment_id, $size, $icon, $attr )`
 * `Network_Media_Library\has_custom_logo( $blog_id )`
-* `Network_Media_Library\prime_post_thumbnail_caches( $posts )` loads the featured images of a list of posts in one batch. Loops do this automatically.
+* `Network_Media_Library\add_media_image_attributes( $content, $context )` adds width, height, `srcset` and `sizes` to media site images in HTML. Call it before your own call to `wp_filter_content_tags()`, with the same context.
+* `Network_Media_Library\prime_post_thumbnail_caches( $posts )` loads the featured images of a list of posts in one batch.
 
-Images in content, featured images, `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`, `get_the_post_thumbnail_url()`, `get_custom_logo()` and galleries work without changes.
+These work without changes: `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`, `get_the_post_thumbnail()`, `the_post_thumbnail()`, the Post Featured Image block, `get_the_post_thumbnail_url()`, `get_custom_logo()` (also for another site from a media site request), images in post content, excerpts and widgets, and the gallery shortcode.
+
+Known limits:
+
+* Featured images render on the media site inside `wp_get_attachment_image()`, so callbacks there (such as `wp_get_attachment_image_attributes` or `wp_get_attachment_image`) run on the media site. A callback there that reads the post's site, for example another post's featured image, must switch back to that site itself. Callbacks on `begin_fetch_post_thumbnail_html`, `end_fetch_post_thumbnail_html` and `post_thumbnail_html` run on the post's site.
+* Core checks each featured image with `wp_attachment_is_image()` on the post's site before any filter runs, and doesn't cache an attachment it can't find, so each featured image from the media site costs one query on the post's site. Callbacks on `image_downsize` that run before the plugin's, such as the WordPress VIP resizer, also run once on the post's site.
+* Featured images load from the media site in one batch when the first one renders in a loop: the main loop, custom `WP_Query` loops (also nested ones), and blocks that loop over a query: Query Loop, and Latest Posts from WordPress 7.1. Posts listed without a loop aren't batched, such as REST API collections, a `foreach` over `get_posts()`, or Latest Posts before WordPress 7.1; call `prime_post_thumbnail_caches()` for your own lists.
+* Core calls `wp_filter_content_tags()` directly for block templates, template parts and the full post content in the Latest Posts block, so media site images there get no width, height, `srcset` or `sizes`.
+* A gallery renders from the media site unless every attachment it lists is marked as local, so one gallery can't mix local and media site attachments.
+* A `wp_img_tag_add_width_and_height_attr` or `wp_img_tag_add_srcset_and_sizes_attr` callback runs on the media site for a media site image. If it turns the attribute off, core asks again on the post's site, where the attribute is still missing, and the plugin turns it off there too.
+* In WordPress 5.5, which has no `wp_get_attachment_image` filter, a featured image from the media site renders from `post_thumbnail_html`, after `end_fetch_post_thumbnail_html`, so filters that plugins add only between the two fetch actions don't apply to it.
 
 ## Usage
 
