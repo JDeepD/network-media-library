@@ -21,9 +21,6 @@ class Test_Admin extends Multisite_Test_Case {
 		} finally {
 			\Network_Media_Library\media_list_query_switched( false );
 			\Network_Media_Library\media_list_loop_query( 'clear' );
-			if ( function_exists( 'Network_Media_Library\\deleting_media_attachment_ids' ) ) {
-				\Network_Media_Library\deleting_media_attachment_ids( 'clear' );
-			}
 			\Network_Media_Library\image_size_options_cache( 'clear', (int) $this->media_site_id );
 			\Network_Media_Library\image_size_options_cache( 'clear', (int) $this->content_site_id );
 			remove_filter( 'pre_handle_404', 'Network_Media_Library\\restore_after_media_list_query', 0 );
@@ -536,20 +533,17 @@ class Test_Admin extends Multisite_Test_Case {
 			try {
 				$this->assertTrue( apply_filters( 'media_library_show_video_playlist', true ) );
 
-				$initial_salt = null;
-				if ( function_exists( 'wp_cache_get_salted' ) ) {
-					switch_to_blog( $this->media_site_id );
-					try {
-						$raw_entry = wp_cache_get( 'media_library_months_with_files:all', \Network_Media_Library\CACHE_GROUP );
-					} finally {
-						restore_current_blog();
-					}
-
-					$this->assertIsArray( $raw_entry );
-					$this->assertArrayHasKey( 'salt', $raw_entry );
-					$this->assertArrayHasKey( 'data', $raw_entry );
-					$initial_salt = $raw_entry['salt'];
+				switch_to_blog( $this->media_site_id );
+				try {
+					$raw_entry = wp_cache_get( 'media_library_months_with_files:all', \Network_Media_Library\CACHE_GROUP );
+				} finally {
+					restore_current_blog();
 				}
+
+				$this->assertIsArray( $raw_entry );
+				$this->assertArrayHasKey( 'salt', $raw_entry );
+				$this->assertArrayHasKey( 'data', $raw_entry );
+				$initial_salt = $raw_entry['salt'];
 
 				// Alt-text edit, title/caption/description edit, and non-attachment post writes must not invalidate the cache.
 				switch_to_blog( $this->media_site_id );
@@ -593,17 +587,15 @@ class Test_Admin extends Multisite_Test_Case {
 				$this->assertSame( 2025, (int) $moved_months[0]->year );
 				$this->assertSame( 10, (int) $moved_months[0]->month );
 
-				if ( function_exists( 'wp_cache_get_salted' ) ) {
-					switch_to_blog( $this->media_site_id );
-					try {
-						$updated_entry = wp_cache_get( 'media_library_months_with_files:all', \Network_Media_Library\CACHE_GROUP );
-					} finally {
-						restore_current_blog();
-					}
-
-					$this->assertIsArray( $updated_entry );
-					$this->assertNotSame( $initial_salt, $updated_entry['salt'] );
+				switch_to_blog( $this->media_site_id );
+				try {
+					$updated_entry = wp_cache_get( 'media_library_months_with_files:all', \Network_Media_Library\CACHE_GROUP );
+				} finally {
+					restore_current_blog();
 				}
+
+				$this->assertIsArray( $updated_entry );
+				$this->assertNotSame( $initial_salt, $updated_entry['salt'] );
 
 				// Trashing and untrashing invalidates active/trash month scopes.
 				$this->assertCount( 1, apply_filters( 'pre_months_dropdown_query', false, 'attachment' ) );

@@ -19,7 +19,6 @@ use function Network_Media_Library\get_attachment_url;
 use function Network_Media_Library\has_custom_logo;
 use function Network_Media_Library\is_media_site_attachment;
 use function Network_Media_Library\prime_post_thumbnail_caches;
-use function Network_Media_Library\render_post_thumbnail;
 use function Network_Media_Library\with_blog;
 
 /**
@@ -388,12 +387,9 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Media site images get their attributes before core's content tag filter at the priority WordPress 5.5 used.
-	 *
-	 * WordPress 5.5 hooked wp_filter_content_tags() to the_content at priority 10, after wpautop() and the other
-	 * callbacks at 10. Core only adds loading attributes to images that have a width and height.
+	 * An earlier core content tag filter still adds dimensions, loading attributes, and srcset to shared images.
 	 */
-	public function test_content_images_get_attributes_before_core_at_an_older_priority() {
+	public function test_content_images_get_attributes_when_core_runs_before_cache_priming() {
 		list( $attachment_id, $url ) = $this->create_media_image();
 		$seen                        = [];
 		$tag_filter                  = static function ( $image ) use ( &$seen ) {
@@ -409,7 +405,7 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		$this->assertStringContainsString( 'width="640" height="480"', $html );
 		$this->assertStringContainsString( 'srcset="', $html );
-		$this->assertStringContainsString( 'loading="lazy"', $html, 'Core adds loading attributes after the media site attributes.' );
+		$this->assertStringContainsString( 'loading="lazy"', $html, 'Core adds loading attributes after dimensions are resolved.' );
 		$this->assertCount( 1, $seen );
 		$this->assertStringContainsString( 'srcset="', $seen[0], 'wp_content_img_tag sees the media site attributes.' );
 	}
@@ -576,13 +572,13 @@ class Test_Rendering extends Multisite_Test_Case {
 		$this->update_media_meta( $attachment_id, '_wp_attachment_image_alt', 'A canola field' );
 		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
 
-		$html = get_the_post_thumbnail( $post_id, 'medium' );
+		$html = get_the_post_thumbnail( $post_id, 'medium', [ 'class' => 'custom' ] );
 
 		$this->assertStringContainsString( 'src="' . esc_url( $medium_url ) . '"', $html );
 		$this->assertStringContainsString( 'alt="A canola field"', $html );
 		$this->assertStringContainsString( 'srcset="' . esc_url( $medium_url ) . ' 300w, ' . esc_url( $full_url ) . ' 640w"', $html );
 		$this->assertStringContainsString( '(max-width: 300px) 100vw, 300px"', $html );
-		$this->assertStringContainsString( 'wp-post-image', $html );
+		$this->assertStringContainsString( 'class="custom wp-post-image"', $html );
 	}
 
 	/**
@@ -860,27 +856,6 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Without the wp_get_attachment_image filter, as before WordPress 5.6, featured images render with their HTML filter.
-	 */
-	public function test_post_thumbnail_renders_without_the_attachment_image_filter() {
-		list( $attachment_id ) = $this->create_media_image();
-		$medium_url            = $this->get_media_image_url( $attachment_id, 'medium' );
-		$post_id               = self::factory()->post->create();
-
-		$this->update_media_meta( $attachment_id, '_wp_attachment_image_alt', 'A canola field' );
-		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
-
-		remove_all_filters( 'wp_get_attachment_image' );
-		$html = get_the_post_thumbnail( $post_id, 'medium', [ 'class' => 'custom' ] );
-
-		$this->assertStringContainsString( 'src="' . esc_url( $medium_url ) . '"', $html );
-		$this->assertStringContainsString( 'alt="A canola field"', $html );
-		$this->assertStringContainsString( 'class="custom wp-post-image"', $html );
-		$this->assertStringContainsString( 'srcset="', $html );
-		$this->assertSame( $medium_url, wp_get_attachment_image_src( $attachment_id, 'medium' )[0] );
-	}
-
-	/**
 	 * The core fetch, media render, and final HTML each expose their own site to callbacks.
 	 */
 	public function test_post_thumbnail_hooks_run_on_the_expected_sites() {
@@ -1137,6 +1112,7 @@ class Test_Rendering extends Multisite_Test_Case {
 			if ( get_current_blog_id() === $content_site_id ) {
 				unset( $loading_attrs['loading'] );
 				$loading_attrs['fetchpriority'] = 'high';
+				$loading_attrs['decoding']      = 'sync';
 			}
 
 			return $loading_attrs;
@@ -1147,37 +1123,6 @@ class Test_Rendering extends Multisite_Test_Case {
 		add_filter( 'wp_get_loading_optimization_attributes', $eager );
 		$html = get_the_post_thumbnail( $post_id, 'medium' );
 
-		$this->assertStringContainsString( 'fetchpriority="high"', $html );
-		$this->assertStringNotContainsString( 'loading=', $html );
-	}
-
-	/**
-	 * The pre-6.4 path passes explicit loading attributes to core.
-	 */
-	public function test_post_thumbnail_passes_loading_attributes_to_core_before_6_4() {
-		list( $attachment_id ) = $this->create_media_image();
-		$media_attributes      = [];
-
-		add_filter(
-			'pre_wp_get_loading_optimization_attributes',
-			static function ( $loading, $tag, $attr ) use ( &$media_attributes ) {
-				$media_attributes = $attr;
-
-				return $loading;
-			},
-			10,
-			3
-		);
-
-		$html = with_blog(
-			$this->media_site_id,
-			static function () use ( $attachment_id ) {
-				return render_post_thumbnail( '<img fetchpriority="high" decoding="sync">', $attachment_id, 'medium', [], false );
-			}
-		);
-
-		$this->assertArrayNotHasKey( 'data-nml-thumbnail-render', $media_attributes );
-		$this->assertSame( false, $media_attributes['loading'] ?? null );
 		$this->assertStringContainsString( 'fetchpriority="high"', $html );
 		$this->assertStringContainsString( 'decoding="sync"', $html );
 		$this->assertStringNotContainsString( 'loading=', $html );
@@ -1616,6 +1561,10 @@ class Test_Rendering extends Multisite_Test_Case {
 	 * Featured images in a Latest Posts block are loaded in one batch.
 	 */
 	public function test_latest_posts_block_featured_images_load_in_one_batch() {
+		if ( ! is_wp_version_compatible( '7.1' ) ) {
+			$this->markTestSkipped( 'The Latest Posts block renders through a loop from WordPress 7.1; earlier releases use foreach.' );
+		}
+
 		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_latest_posts_block' ] );
 	}
 
