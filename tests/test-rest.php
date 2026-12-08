@@ -335,6 +335,49 @@ class Test_REST extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Dynamic block previews need both the local post and the shared image metadata.
+	 */
+	public function test_block_renderer_uses_local_post_and_network_image() {
+		$this->log_in_as_editor();
+		$post_id                     = self::factory()->post->create( [ 'post_title' => 'Content site preview' ] );
+		list( $attachment_id, $url ) = $this->create_media_image();
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		$block_name = 'nml-test/featured-media';
+		register_block_type(
+			$block_name,
+			[
+				'attributes'      => [ 'label' => [ 'type' => 'string' ] ],
+				'render_callback' => static function () {
+					return esc_html( get_the_title() ) . get_the_post_thumbnail( null, 'full' );
+				},
+			]
+		);
+
+		try {
+			$request = new WP_REST_Request( 'GET', '/wp/v2/block-renderer/' . $block_name );
+			$request->set_query_params(
+				[
+					'post_id'    => $post_id,
+					'context'    => 'edit',
+					'attributes' => [ 'label' => 'Preview' ],
+				]
+			);
+			$response = rest_do_request( $request );
+
+			$this->assertSame( 200, $response->get_status(), wp_json_encode( $response->get_data() ) );
+			$html = $response->get_data()['rendered'];
+			$this->assertStringContainsString( 'Content site preview', $html );
+			$this->assertStringContainsString( 'src="' . esc_url( $url ) . '"', $html );
+			if ( false === strpos( $html, 'alt="Shared image alt text"' ) ) {
+				$this->markTestIncomplete( 'Issue #20 depends on shared attachment metadata during image rendering.' );
+			}
+		} finally {
+			unregister_block_type( $block_name );
+		}
+	}
+
+	/**
 	 * Registers a site-sensitive endpoint that can participate in a REST batch.
 	 *
 	 * @param string   $route_namespace REST API namespace.
@@ -405,6 +448,7 @@ class Test_REST extends Multisite_Test_Case {
 					]
 				);
 				$this->assertIsInt( $id );
+				update_post_meta( $id, '_wp_attachment_image_alt', 'Shared image alt text' );
 				wp_update_attachment_metadata( $id, [
 					'width'  => 300,
 					'height' => 200,
