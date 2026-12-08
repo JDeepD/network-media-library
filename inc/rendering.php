@@ -167,7 +167,7 @@ add_action( 'begin_fetch_post_thumbnail_html', __NAMESPACE__ . '\prime_running_l
  * Renders a media site featured image after core resolves the post and fetches its image on the content site.
  *
  * Core's first fetch uses the content site's loading policy and advances its media counters. Preserve its loading
- * attributes on the replacement. From WordPress 6.4, each render carries its own marker to skip the second loading
+ * attributes on the replacement. Each render carries its own marker to skip the second loading
  * calculation and let nested images keep their own loading behavior.
  *
  * @param string       $html              The post thumbnail HTML.
@@ -188,7 +188,7 @@ function filter_post_thumbnail_html( $html, $post_id, $post_thumbnail_id, $size,
 
 	return with_media_site(
 		static function () use ( $html, $post_thumbnail_id, $size, $attr ) {
-			return render_post_thumbnail( $html, (int) $post_thumbnail_id, $size, $attr, is_wp_version_compatible( '6.4' ) );
+			return render_post_thumbnail( $html, (int) $post_thumbnail_id, $size, $attr );
 		}
 	);
 }
@@ -197,20 +197,13 @@ add_filter( 'post_thumbnail_html', __NAMESPACE__ . '\filter_post_thumbnail_html'
 /**
  * Renders the media site's attachment with the loading attributes from the first fetch.
  *
- * WordPress 6.2 introduced the HTML tag processor. WordPress 6.4 added the hook that skips the second loading pass.
- *
- * @param string       $html                      Core's initial thumbnail HTML.
- * @param int          $attachment_id             Image attachment ID.
- * @param string|int[] $size                      Image size.
- * @param array        $attr                      Image attributes.
- * @param bool         $skip_loading_optimization Whether core can skip the second loading calculation.
+ * @param string       $html          Core's initial thumbnail HTML.
+ * @param int          $attachment_id Image attachment ID.
+ * @param string|int[] $size          Image size.
+ * @param array        $attr          Image attributes.
  * @return string Thumbnail HTML.
  */
-function render_post_thumbnail( string $html, int $attachment_id, $size, array $attr, bool $skip_loading_optimization ): string {
-	if ( ! class_exists( WP_HTML_Tag_Processor::class ) ) {
-		return wp_get_attachment_image( $attachment_id, $size, false, $attr );
-	}
-
+function render_post_thumbnail( string $html, int $attachment_id, $size, array $attr ): string {
 	$image = new WP_HTML_Tag_Processor( $html );
 	if ( ! $image->next_tag( 'IMG' ) ) {
 		return wp_get_attachment_image( $attachment_id, $size, false, $attr );
@@ -226,12 +219,6 @@ function render_post_thumbnail( string $html, int $attachment_id, $size, array $
 		} else {
 			unset( $attr[ $name ] );
 		}
-	}
-
-	// On 6.2 and 6.3 the replacement uses the attachment-image context. Explicit loading=false keeps core from
-	// adding lazy loading when the first pass omitted it. Copying fetchpriority preserves 6.3's high-priority image.
-	if ( ! $skip_loading_optimization ) {
-		return wp_get_attachment_image( $attachment_id, $size, false, $attr );
 	}
 
 	$marker                            = wp_generate_uuid4();
@@ -476,7 +463,7 @@ function load_post_thumbnails( array $post_ids ) {
  * can't mix local and media site attachments.
  *
  * @param string       $output   The gallery output.
- * @param array|string $attr     Attributes of the gallery shortcode. WordPress 5.5 passes an empty string when there are none.
+ * @param array|string $attr     Attributes passed to the gallery shortcode.
  * @param int          $instance Unique numeric ID of this gallery shortcode instance.
  * @return string The gallery output.
  */
@@ -594,20 +581,15 @@ function filter_content_image_tag( $image, $context, $attachment_id ) {
 	);
 
 	// Core's auto-sizes pass ran before the newly calculated sizes were available.
-	if ( $filtered !== $image && false === strpos( $image, ' sizes=' ) && function_exists( 'wp_img_tag_add_auto_sizes' ) ) {
+	if ( $filtered !== $image && false === strpos( $image, ' sizes=' ) ) {
 		$filtered = wp_img_tag_add_auto_sizes( $filtered );
 	}
 
 	return $filtered;
 }
 
-if ( is_wp_version_compatible( '6.0' ) ) {
-	add_filter( 'wp_image_src_get_dimensions', __NAMESPACE__ . '\filter_content_image_dimensions', PHP_INT_MAX, 4 );
-	add_filter( 'wp_content_img_tag', __NAMESPACE__ . '\filter_content_image_tag', 0, 3 );
-} else {
-	// Without wp_content_img_tag, keep explicit dimensions and srcset and skip local metadata for shared IDs.
-	add_filter( 'wp_img_tag_add_width_and_height_attr', __NAMESPACE__ . '\skip_local_image_lookup', PHP_INT_MAX, 4 );
-}
+add_filter( 'wp_image_src_get_dimensions', __NAMESPACE__ . '\filter_content_image_dimensions', PHP_INT_MAX, 4 );
+add_filter( 'wp_content_img_tag', __NAMESPACE__ . '\filter_content_image_tag', 0, 3 );
 
 /**
  * Filters the custom logo output so a logo from the network media library site is shown.

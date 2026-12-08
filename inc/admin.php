@@ -353,49 +353,15 @@ function bump_media_site_cache_last_changed(): string {
 		$previous = (string) $previous;
 	}
 
-	$time = function_exists( 'wp_cache_set_last_changed' )
-		? (string) wp_cache_set_last_changed( CACHE_GROUP )
-		: microtime();
+	$time = (string) wp_cache_set_last_changed( CACHE_GROUP );
 
 	if ( false !== $previous && ( $time === $previous || 0 === strpos( $previous, $time . ':' ) ) ) {
 		++$counter;
 		$time .= ':' . $counter;
 		wp_cache_set( 'last_changed', $time, CACHE_GROUP );
-	} elseif ( ! function_exists( 'wp_cache_set_last_changed' ) ) {
-		wp_cache_set( 'last_changed', $time, CACHE_GROUP );
 	}
 
 	return $time;
-}
-
-/**
- * Tracks attachment IDs currently being deleted on the media site.
- *
- * Lets `handle_deleted_attachment()` invalidate reliably after `$wpdb->delete()` completes even
- * on WordPress versions prior to 5.5 where `deleted_post` did not pass the `$post` object.
- *
- * @param string $action  One of `add`, `remove`, or `clear`.
- * @param int    $post_id Attachment ID for `add` or `remove`.
- * @return bool True when `remove` found a tracked ID, false otherwise.
- */
-function deleting_media_attachment_ids( string $action, int $post_id = 0 ): bool {
-	static $ids = [];
-
-	if ( 'add' === $action && $post_id > 0 ) {
-		$ids[ $post_id ] = true;
-		return true;
-	}
-
-	if ( 'remove' === $action && isset( $ids[ $post_id ] ) ) {
-		unset( $ids[ $post_id ] );
-		return true;
-	}
-
-	if ( 'clear' === $action ) {
-		$ids = [];
-	}
-
-	return false;
 }
 
 /**
@@ -434,41 +400,20 @@ function handle_updated_attachment( $post_id, $post_after, $post_before ) {
 add_action( 'attachment_updated', __NAMESPACE__ . '\handle_updated_attachment', 10, 3 );
 
 /**
- * Records an attachment ID before deletion begins on the media site.
- *
- * @param int $post_id Attachment ID being deleted.
- */
-function track_deleting_attachment( $post_id ) {
-	if ( get_current_blog_id() !== get_site_id() ) {
-		return;
-	}
-
-	deleting_media_attachment_ids( 'add', (int) $post_id );
-}
-add_action( 'delete_attachment', __NAMESPACE__ . '\track_deleting_attachment' );
-
-/**
  * Invalidates media-site metadata caches immediately after an attachment row is deleted.
  *
- * @param int          $post_id Deleted post ID.
- * @param WP_Post|null $post    Deleted post object (available since WordPress 5.5).
+ * @param int     $post_id Deleted post ID.
+ * @param WP_Post $post    Deleted post object.
  */
-function handle_deleted_attachment( $post_id, $post = null ) {
-	if ( get_current_blog_id() !== get_site_id() ) {
-		return;
-	}
-
-	$post_id     = (int) $post_id;
-	$was_tracked = deleting_media_attachment_ids( 'remove', $post_id );
-
-	if ( $was_tracked || ( $post instanceof WP_Post && 'attachment' === $post->post_type ) ) {
+function handle_deleted_attachment( $post_id, WP_Post $post ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the action callback signature.
+	if ( 'attachment' === $post->post_type ) {
 		bump_media_site_cache_last_changed();
 	}
 }
 add_action( 'deleted_post', __NAMESPACE__ . '\handle_deleted_attachment', 10, 2 );
 
 /**
- * Retrieves a salted value from `CACHE_GROUP`, keeping fixed keys on WordPress 6.9+.
+ * Retrieves a salted value from a fixed key in `CACHE_GROUP`.
  *
  * Callers must store non-false, non-null values (e.g. arrays or integers) because `false`
  * signals a cache miss or salt mismatch.
@@ -478,18 +423,11 @@ add_action( 'deleted_post', __NAMESPACE__ . '\handle_deleted_attachment', 10, 2 
  * @return mixed Cached data, or false on miss/stale salt.
  */
 function get_salted_media_cache( string $cache_key, string $salt ) {
-	if ( function_exists( 'wp_cache_get_salted' ) ) {
-		return wp_cache_get_salted( $cache_key, CACHE_GROUP, $salt );
-	}
-
-	$found  = false;
-	$cached = wp_cache_get( $cache_key . ':' . str_replace( ' ', ':', $salt ), CACHE_GROUP, false, $found );
-
-	return $found ? $cached : false;
+	return wp_cache_get_salted( $cache_key, CACHE_GROUP, $salt );
 }
 
 /**
- * Stores a salted value in `CACHE_GROUP`, overwriting the fixed key on WordPress 6.9+.
+ * Stores a salted value at a fixed key in `CACHE_GROUP`.
  *
  * @param string $cache_key Base cache key.
  * @param mixed  $data      Non-false, non-null data to cache.
@@ -497,17 +435,13 @@ function get_salted_media_cache( string $cache_key, string $salt ) {
  * @return bool True on success, false on failure.
  */
 function set_salted_media_cache( string $cache_key, $data, string $salt ): bool {
-	if ( function_exists( 'wp_cache_set_salted' ) ) {
-		return (bool) wp_cache_set_salted( $cache_key, $data, CACHE_GROUP, $salt );
-	}
-
-	return (bool) wp_cache_set( $cache_key . ':' . str_replace( ' ', ':', $salt ), $data, CACHE_GROUP );
+	return (bool) wp_cache_set_salted( $cache_key, $data, CACHE_GROUP, $salt );
 }
 
 /**
  * Filters available attachment MIME types in `upload.php` list mode on non-media sites.
  *
- * Cached with a fixed salted key (on WordPress 6.9+) against the dedicated media-site
+ * Cached with a fixed salted key against the dedicated media-site
  * attachment `last_changed` salt.
  *
  * @param string[]|null $mime_types Precomputed MIME types, or null to query core's default.
@@ -1243,9 +1177,7 @@ function get_media_site_image_size_options() {
 	}
 
 	$read_options = static function () {
-		if ( function_exists( 'wp_prime_option_caches' ) ) {
-			wp_prime_option_caches( IMAGE_SIZE_OPTIONS );
-		}
+		wp_prime_option_caches( IMAGE_SIZE_OPTIONS );
 
 		$sentinel = new stdClass();
 		$values   = [];

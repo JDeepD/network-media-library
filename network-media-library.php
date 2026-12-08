@@ -28,8 +28,8 @@
  * License URI: ./LICENSE
  * Text Domain: network-media-library
  * Domain Path: /languages
- * Requires at least: 5.5
- * Requires PHP: 7.0
+ * Requires at least: 7.0
+ * Requires PHP: 7.4
  */
 
 declare( strict_types=1 );
