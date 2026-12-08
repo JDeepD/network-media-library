@@ -7,24 +7,312 @@
 
 namespace Network_Media_Library\Tests;
 
+use WP_REST_Request;
+use function Network_Media_Library\with_media_site;
+
 /**
  * Media capability tests.
  */
 class Test_Capabilities extends Multisite_Test_Case {
 
 	/**
-	 * A content site author can upload on the media site for this request.
+	 * Users without a media-site role keep the limits of their content-site role.
+	 *
+	 * @dataProvider data_content_site_roles
+	 * @param string $role        Role on the content site.
+	 * @param bool   $can_upload  Whether the role can upload.
+	 * @param bool   $can_edit    Whether the role can edit its own attachments.
+	 * @param bool   $edit_others Whether the role can edit other users' attachments.
 	 */
-	public function test_map_meta_cap_grants_upload_files_to_content_site_author() {
-		$user_id = self::factory()->user->create( [ 'role' => 'author' ] );
+	public function test_content_site_attachment_capabilities( string $role, bool $can_upload, bool $can_edit, bool $edit_others ) {
+		$user_id  = self::factory()->user->create( [ 'role' => $role ] );
+		$other_id = self::factory()->user->create( [ 'role' => 'author' ] );
 		$this->assertFalse( is_user_member_of_blog( $user_id, $this->media_site_id ) );
 
-		switch_to_blog( $this->media_site_id );
+		with_media_site(
+			function () use ( $user_id, $other_id, $can_upload, $can_edit, $edit_others ) {
+				$own   = self::factory()->attachment->create( [ 'post_author' => $user_id ] );
+				$other = self::factory()->attachment->create( [ 'post_author' => $other_id ] );
+
+				$this->assertSame( $can_upload, user_can( $user_id, 'upload_files' ) );
+				$this->assertSame( $can_edit, user_can( $user_id, 'edit_post', $own ) );
+				$this->assertSame( $edit_others, user_can( $user_id, 'edit_post', $other ) );
+				$this->assertFalse( user_can( $user_id, 'delete_post', $own ) );
+				$this->assertFalse( user_can( $user_id, 'delete_post', $other ) );
+			}
+		);
+	}
+
+	/**
+	 * Supplies the default content-site roles and their media permissions.
+	 *
+	 * @return array Test cases.
+	 */
+	public static function data_content_site_roles(): array {
+		return [
+			'administrator' => [ 'administrator', true, true, true ],
+			'editor'        => [ 'editor', true, true, true ],
+			'author'        => [ 'author', true, true, false ],
+			'contributor'   => [ 'contributor', false, false, false ],
+			'subscriber'    => [ 'subscriber', false, false, false ],
+		];
+	}
+
+	/**
+	 * A higher role on the media site does not override the originating role.
+	 */
+	public function test_content_site_permissions_take_precedence_over_media_site_role() {
+		$user_id = self::factory()->user->create( [ 'role' => 'subscriber' ] );
+		add_user_to_blog( $this->media_site_id, $user_id, 'editor' );
+
+		with_media_site(
+			function () use ( $user_id ) {
+				$attachment_id = self::factory()->attachment->create( [ 'post_author' => $user_id ] );
+
+				$this->assertFalse( user_can( $user_id, 'upload_files' ) );
+				$this->assertFalse( user_can( $user_id, 'edit_post', $attachment_id ) );
+			}
+		);
+	}
+
+	/**
+	 * A private attachment requires the extra private-post capability, even for uploaders.
+	 */
+	public function test_edit_checks_all_mapped_capabilities() {
+		$user_id  = self::factory()->user->create( [ 'role' => 'editor' ] );
+		$other_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		$user     = get_userdata( $user_id );
+		$user->add_cap( 'edit_private_posts', false );
+
+		with_media_site(
+			function () use ( $user_id, $other_id ) {
+				$attachment_id = self::factory()->attachment->create(
+					[
+						'post_author' => $other_id,
+						'post_status' => 'private',
+					]
+				);
+
+				$this->assertFalse( user_can( $user_id, 'edit_post', $attachment_id ) );
+			}
+		);
+	}
+
+	/**
+	 * A hard denial from capability mapping applies even to a super admin.
+	 */
+	public function test_edit_respects_explicit_denial() {
+		$user_id = self::factory()->user->create();
+		grant_super_admin( $user_id );
+
+		$deny = static function ( $caps, $cap ) {
+			return 'edit_post' === $cap ? [ 'do_not_allow' ] : $caps;
+		};
+		add_filter( 'map_meta_cap', $deny, 5, 2 );
 		try {
-			$this->assertSame( [ 'exist' ], map_meta_cap( 'upload_files', $user_id ) );
-			$this->assertTrue( user_can( $user_id, 'upload_files' ) );
+			with_media_site(
+				function () use ( $user_id ) {
+					$attachment_id = self::factory()->attachment->create();
+
+					$this->assertFalse( user_can( $user_id, 'edit_post', $attachment_id ) );
+					$this->assertFalse( user_can( $user_id, 'delete_post', PHP_INT_MAX ) );
+				}
+			);
 		} finally {
-			restore_current_blog();
+			remove_filter( 'map_meta_cap', $deny, 5 );
 		}
+	}
+
+	/**
+	 * When WordPress uses edit access to determine readability, ownership still matters.
+	 */
+	public function test_read_post_respects_edit_permissions_for_nonpublic_attachment() {
+		$author_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		$editor_id = self::factory()->user->create( [ 'role' => 'editor' ] );
+
+		with_media_site(
+			function () use ( $author_id, $editor_id ) {
+				$parent_id     = self::factory()->post->create( [ 'post_status' => 'draft' ] );
+				$attachment_id = self::factory()->attachment->create(
+					[
+						'post_author' => 0,
+						'post_parent' => $parent_id,
+					]
+				);
+
+				$this->assertFalse( user_can( $author_id, 'read_post', $attachment_id ) );
+				$this->assertTrue( user_can( $editor_id, 'read_post', $attachment_id ) );
+				$this->assertFalse( user_can( $editor_id, 'read' ) );
+			}
+		);
+	}
+
+	/**
+	 * A super admin cannot delete a shared attachment from the content site's REST API.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_rest_delete_is_denied_for_content_site_super_admin() {
+		define( 'REST_REQUEST', true );
+
+		$user_id = self::factory()->user->create();
+		grant_super_admin( $user_id );
+		wp_set_current_user( $user_id );
+
+		$attachment_id = with_media_site(
+			static function () use ( $user_id ) {
+				return self::factory()->attachment->create( [ 'post_author' => $user_id ] );
+			}
+		);
+
+		$request = new WP_REST_Request( 'DELETE', '/wp/v2/media/' . $attachment_id );
+		$request->set_query_params( [ 'force' => true ] );
+
+		try {
+			$response = rest_get_server()->dispatch( $request );
+		} finally {
+			// Restore the blog if the REST routing hook left it switched.
+			if ( get_current_blog_id() === $this->media_site_id ) {
+				restore_current_blog();
+			}
+		}
+
+		$this->assertSame( 403, $response->get_status() );
+		$this->assertSame( 'rest_cannot_delete', $response->get_data()['code'] );
+		with_media_site(
+			function () use ( $attachment_id ) {
+				$this->assertNotNull( get_post( $attachment_id ) );
+			}
+		);
+	}
+
+	/**
+	 * Guard both core deletion functions for attachments, including non-image media.
+	 */
+	public function test_programmatic_cross_site_attachment_deletion_is_blocked() {
+		with_media_site(
+			function () {
+				$attachment_id = self::factory()->attachment->create( [ 'post_mime_type' => 'application/pdf' ] );
+
+				$this->assertFalse( wp_delete_attachment( $attachment_id, true ) );
+				$this->assertFalse( wp_delete_post( $attachment_id, true ) );
+				$this->assertNotNull( get_post( $attachment_id ) );
+			}
+		);
+	}
+
+	/**
+	 * Trashing an attachment from a content site is also blocked.
+	 */
+	public function test_media_trash_is_blocked_from_content_site() {
+		with_media_site(
+			function () {
+				$attachment_id = self::factory()->attachment->create();
+
+				$this->assertFalse( wp_trash_post( $attachment_id ) );
+				$this->assertFalse( wp_delete_attachment( $attachment_id ) );
+				$this->assertSame( 'inherit', get_post( $attachment_id )->post_status );
+			}
+		);
+	}
+
+	/**
+	 * A deletion policy can exempt one attachment and still respects WordPress capabilities.
+	 */
+	public function test_delete_opt_in_uses_core_capabilities_on_content_site() {
+		$author_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		$editor_id = self::factory()->user->create( [ 'role' => 'editor' ] );
+		wp_set_current_user( $editor_id );
+
+		with_media_site(
+			function () use ( $author_id, $editor_id ) {
+				$allowed_id = self::factory()->attachment->create( [ 'post_author' => $author_id ] );
+				$blocked_id = self::factory()->attachment->create( [ 'post_author' => $author_id ] );
+				$allow      = function ( $allowed, $post_id, $user_id, $origin_site_id ) use ( $allowed_id, $editor_id ) {
+					$this->assertFalse( $allowed );
+
+					return $post_id === $allowed_id && $user_id === $editor_id && $origin_site_id === $this->content_site_id;
+				};
+
+				add_filter( 'network-media-library/allow_delete', $allow, 10, 4 );
+				try {
+					$this->assertFalse( user_can( $editor_id, 'delete_post', $blocked_id ) );
+					$this->assertTrue( user_can( $editor_id, 'delete_post', $allowed_id ) );
+					$this->assertFalse( wp_delete_attachment( $blocked_id, true ) );
+					$this->assertInstanceOf( \WP_Post::class, wp_delete_attachment( $allowed_id, true ) );
+					$this->assertNull( get_post( $allowed_id ) );
+				} finally {
+					remove_filter( 'network-media-library/allow_delete', $allow, 10 );
+				}
+			}
+		);
+	}
+
+	/**
+	 * Leaving the cross-site restriction still requires the core deletion capabilities.
+	 */
+	public function test_delete_opt_in_does_not_grant_delete_others_posts() {
+		$author_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		$other_id  = self::factory()->user->create( [ 'role' => 'author' ] );
+		add_filter( 'network-media-library/allow_delete', '__return_true' );
+
+		try {
+			with_media_site(
+				function () use ( $author_id, $other_id ) {
+					$own   = self::factory()->attachment->create( [ 'post_author' => $author_id ] );
+					$other = self::factory()->attachment->create( [ 'post_author' => $other_id ] );
+
+					$this->assertTrue( user_can( $author_id, 'delete_post', $own ) );
+					$this->assertFalse( user_can( $author_id, 'delete_post', $other ) );
+				}
+			);
+		} finally {
+			remove_filter( 'network-media-library/allow_delete', '__return_true' );
+		}
+	}
+
+	/**
+	 * WordPress retains control of requests that originate on the media site.
+	 */
+	public function test_media_site_request_retains_core_permissions_and_deletion() {
+		$author_id    = self::factory()->user->create( [ 'role' => 'subscriber' ] );
+		$other_id     = self::factory()->user->create( [ 'role' => 'author' ] );
+		$content_site = get_site();
+		add_user_to_blog( $this->media_site_id, $author_id, 'author' );
+
+		with_media_site(
+			function () use ( $author_id, $other_id, $content_site ) {
+				// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate a request bootstrapped on the media site.
+				$GLOBALS['current_blog'] = get_site();
+				try {
+					$own   = self::factory()->attachment->create( [ 'post_author' => $author_id ] );
+					$other = self::factory()->attachment->create( [ 'post_author' => $other_id ] );
+
+					$this->assertTrue( user_can( $author_id, 'upload_files' ) );
+					$this->assertTrue( user_can( $author_id, 'edit_post', $own ) );
+					$this->assertFalse( user_can( $author_id, 'edit_post', $other ) );
+					$this->assertTrue( user_can( $author_id, 'delete_post', $own ) );
+					$this->assertInstanceOf( \WP_Post::class, wp_delete_attachment( $own, true ) );
+					$this->assertNull( get_post( $own ) );
+				} finally {
+					// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the simulated request origin.
+					$GLOBALS['current_blog'] = $content_site;
+				}
+			}
+		);
+	}
+
+	/**
+	 * The media protection does not affect other post types on the media site.
+	 */
+	public function test_programmatic_deletion_of_regular_post_is_unchanged() {
+		with_media_site(
+			function () {
+				$post_id = self::factory()->post->create();
+				$this->assertInstanceOf( \WP_Post::class, wp_delete_post( $post_id, true ) );
+				$this->assertNull( get_post( $post_id ) );
+			}
+		);
 	}
 }
