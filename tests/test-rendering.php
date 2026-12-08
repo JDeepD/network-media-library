@@ -528,6 +528,42 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * An image src lookup downsizes once on the content site, before any filter can stop it, and once on the media site.
+	 *
+	 * The VIP resizer ignores the value it gets, so the plugin's image_downsize callback runs last and the
+	 * wp_get_attachment_image_src callback reuses its result.
+	 */
+	public function test_image_src_downsizes_once_on_each_site() {
+		list( $attachment_id ) = $this->create_media_image();
+		$passes                = [];
+		$resizer               = static function ( $downsize, $id, $size ) use ( &$passes ) {
+			$passes[] = get_current_blog_id();
+
+			if ( ! wp_attachment_is_image( $id ) ) {
+				return false;
+			}
+
+			return [ 'https://resizer.example/' . get_current_blog_id() . '/' . $id . '/' . $size, 300, 225, true ];
+		};
+		$src_calls             = [];
+		$src_filter            = static function ( $image ) use ( &$src_calls ) {
+			$src_calls[] = get_current_blog_id();
+
+			return $image;
+		};
+
+		add_filter( 'image_downsize', $resizer, 5, 3 );
+		add_filter( 'wp_get_attachment_image_src', $src_filter );
+		$image = wp_get_attachment_image_src( $attachment_id, 'medium' );
+		remove_filter( 'wp_get_attachment_image_src', $src_filter );
+		remove_filter( 'image_downsize', $resizer, 5 );
+
+		$this->assertSame( 'https://resizer.example/' . $this->media_site_id . '/' . $attachment_id . '/medium', $image[0] );
+		$this->assertSame( [ $this->content_site_id, $this->media_site_id ], $passes );
+		$this->assertSame( [ $this->content_site_id, $this->media_site_id ], $src_calls );
+	}
+
+	/**
 	 * Featured images in the main loop are loaded from the media site in one batch.
 	 */
 	public function test_main_loop_featured_images_load_in_one_batch() {

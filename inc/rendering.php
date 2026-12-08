@@ -69,21 +69,58 @@ function filter_image_downsize( $downsize, $id, $size ) {
 		return [ '', 0, 0, false ];
 	}
 
-	return with_media_site(
+	$image = with_media_site(
 		static function () use ( $id, $size ) {
 			// This filter runs again on the media site, where it returns early.
 			return image_downsize( $id, $size );
 		}
 	);
+
+	downsized_image( 'store', $id, $size, $image );
+
+	return $image;
 }
 add_filter( 'image_downsize', __NAMESPACE__ . '\filter_image_downsize', PHP_INT_MAX, 3 );
 
 /**
+ * Stores the media site result of the latest `image_downsize()` call, or takes it back.
+ *
+ * `wp_get_attachment_image_src()` applies its filter right after `image_downsize()` returns, at the same hook depth,
+ * so the filter can reuse the result for the same attachment and size instead of downsizing a second time.
+ *
+ * @param string       $action        Either `store` or `take`.
+ * @param int          $attachment_id Attachment ID.
+ * @param string|int[] $size          Image size.
+ * @param array|false  $image         The downsized image to store.
+ * @return array|null The stored image in an array, when taking one that matches; otherwise null.
+ */
+function downsized_image( string $action, $attachment_id, $size, $image = false ) {
+	static $stored = null;
+
+	$key = [ get_current_blog_id(), (int) $attachment_id, $size, get_hook_depth() ];
+
+	if ( 'store' === $action ) {
+		$stored = [
+			'key'   => $key,
+			'image' => $image,
+		];
+
+		return null;
+	}
+
+	$taken  = ( null !== $stored && $key === $stored['key'] ) ? [ $stored['image'] ] : null;
+	$stored = null;
+
+	return $taken;
+}
+
+/**
  * Filters the image src result so it comes from the network media library site.
  *
- * This gets the image src again on the media site, so `wp_get_attachment_image_src` callbacks that read the
- * attachment run there too. It also covers attachments that aren't images: core falls back to the local site when
- * `image_downsize()` finds nothing, where it can find a different attachment with the same ID or a generic icon.
+ * This applies the `wp_get_attachment_image_src` filter again on the media site, so its callbacks that read the
+ * attachment run there too. It reuses the media site result of the `image_downsize` call just before it. It also
+ * covers attachments that aren't images: core falls back to the local site when `image_downsize()` finds nothing,
+ * where it can find a different attachment with the same ID or a generic icon.
  *
  * @param array|false  $image         Either array with src, width & height, icon src, or false.
  * @param int          $attachment_id Image attachment ID.
@@ -101,8 +138,16 @@ function filter_wp_get_attachment_image_src( $image, $attachment_id, $size, $ico
 		return false;
 	}
 
+	$downsized = downsized_image( 'take', $attachment_id, $size );
+
 	return with_media_site(
-		static function () use ( $attachment_id, $size, $icon ) {
+		static function () use ( $attachment_id, $size, $icon, $downsized ) {
+			// Core only changes the downsized image when there's none and an icon is wanted.
+			if ( null !== $downsized && ( $downsized[0] || ! $icon ) ) {
+				/** This filter is documented in wp-includes/media.php */
+				return apply_filters( 'wp_get_attachment_image_src', $downsized[0], $attachment_id, $size, $icon );
+			}
+
 			// This filter runs again on the media site, where it returns early.
 			return wp_get_attachment_image_src( $attachment_id, $size, $icon );
 		}
