@@ -1,9 +1,9 @@
 {
-  "name": "humanmade/network-media-library",
+  "name": "jdeepd/network-media-library-extended",
   "type": "wordpress-muplugin",
-  "description": "Network Media Library provides a central media library that's shared across all sites on the Multisite network.",
+  "description": "Network Media Library Extended provides a central media library that's shared across all sites on the Multisite network.",
   "keywords": ["wordpress", "plugin", "multisite"],
-  "homepage": "https://github.com/humanmade/network-media-library",
+  "homepage": "https://github.com/JDeepD/network-media-library",
   "license": "MIT",
   "authors": [
     {
@@ -19,6 +19,11 @@
     {
       "name": "Frank Bültge",
       "homepage": "https://bueltge.de",
+      "role": "Developer"
+    },
+    {
+      "name": "Jaydeep Das",
+      "homepage": "https://github.com/JDeepD",
       "role": "Developer"
     }
   ],
