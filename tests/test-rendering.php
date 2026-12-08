@@ -725,6 +725,30 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		$this->assertSame( $attachment_id, $local_id );
 		$this->assertFalse( wp_get_attachment_image_src( $attachment_id, 'full' ) );
+		$this->assertFalse( downsize_image( $attachment_id, 'full' ) );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+	}
+
+	/**
+	 * The downsizing helper downsizes an image on the site that stores it.
+	 */
+	public function test_downsize_image_uses_the_attachment_site() {
+		list( $media_id )             = $this->create_media_image();
+		list( $local_id, $local_url ) = $this->create_local_image( $media_id );
+		$media_medium_url             = $this->get_media_image_url( $media_id, 'medium' );
+		$filter                       = static function ( $is_media, $attachment_id ) use ( $local_id ) {
+			return $local_id === $attachment_id ? false : $is_media;
+		};
+
+		$media_image = downsize_image( $media_id, 'medium' );
+
+		add_filter( 'network-media-library/is_media_site_attachment', $filter, 10, 2 );
+		$local_image = downsize_image( $local_id, 'full' );
+		remove_filter( 'network-media-library/is_media_site_attachment', $filter, 10 );
+
+		$this->assertSame( $media_medium_url, $media_image[0] );
+		$this->assertSame( $local_url, $local_image[0] );
+		$this->assertFalse( downsize_image( 0 ) );
 	}
 
 	/**

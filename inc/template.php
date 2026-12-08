@@ -7,16 +7,24 @@
  * with hooks. Use the functions below, or call the core function inside `with_media_site()`:
  *
  * - `wp_get_attachment_url()`: use `get_attachment_url()`.
- * - `wp_get_attachment_caption()` and `get_the_post_thumbnail_caption()`: use `get_attachment_caption()`.
+ * - `wp_get_attachment_caption()`: use `get_attachment_caption()`.
+ * - `get_the_post_thumbnail_caption()`: use `get_attachment_caption( get_post_thumbnail_id( $post ) )`, which reads
+ *   the post's thumbnail ID on the current site first. Don't call it inside `with_media_site()`, which would look
+ *   up the post on the media site.
  * - `wp_attachment_is_image()` and `wp_attachment_is()`: use `attachment_is_image()`.
+ * - `image_downsize()` called directly: use `downsize_image()`. When the media site has no image, such as for a PDF
+ *   without a preview, core goes on to downsize the ID on the current site and can return an unrelated image.
  * - `has_custom_logo()`: use `has_custom_logo()` in this namespace.
  * - `wp_get_attachment_image()` called directly, for alt text, srcset and sizes: use `get_attachment_image()`.
+ * - `wp_filter_content_tags()` called directly: call `add_media_image_attributes()` on the content first. Core calls
+ *   it directly for block templates, template parts and the full content in the Latest Posts block, so images from
+ *   the media site there get no width, height, srcset or sizes.
  * - `wp_get_attachment_link()`, `wp_get_attachment_metadata()`, `get_attached_file()`, `wp_mime_type_icon()`,
  *   and `get_post()` or `get_post_meta()` for an attachment.
  *
  * These work without help: `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`,
  * `get_the_post_thumbnail()`, `the_post_thumbnail()`, `get_the_post_thumbnail_url()`, `get_custom_logo()`,
- * `the_custom_logo()`, content images, and the gallery shortcode.
+ * `the_custom_logo()`, images in post content, excerpts and widgets, and the gallery shortcode.
  *
  * @package network-media-library
  */
@@ -51,6 +59,25 @@ function get_attachment_caption( $attachment_id ) {
 		$attachment_id,
 		static function () use ( $attachment_id ) {
 			return wp_get_attachment_caption( $attachment_id );
+		}
+	);
+}
+
+/**
+ * Downsizes an image on the site that stores it.
+ *
+ * Unlike a direct call to `image_downsize()`, this returns false when the media site has no image for the attachment,
+ * rather than an unrelated image with the same ID on the current site.
+ *
+ * @param int          $attachment_id Attachment ID for image.
+ * @param string|int[] $size          Optional. Image size. Default 'medium'.
+ * @return array|false Array of image data, or false if there is no image.
+ */
+function downsize_image( $attachment_id, $size = 'medium' ) {
+	return with_attachment_site(
+		$attachment_id,
+		static function () use ( $attachment_id, $size ) {
+			return image_downsize( $attachment_id, $size );
 		}
 	);
 }
