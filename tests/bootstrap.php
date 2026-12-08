@@ -28,6 +28,11 @@ require_once $tests_dir . '/includes/functions.php';
 tests_add_filter(
 	'muplugins_loaded',
 	static function () {
+		// An isolated PHPUnit process runs from stdin and has no script path.
+		if ( empty( $_SERVER['SCRIPT_FILENAME'] ) ) {
+			$_SERVER['SCRIPT_FILENAME'] = ABSPATH . 'index.php';
+		}
+
 		require dirname( __DIR__ ) . '/network-media-library.php';
 	}
 );
