@@ -13,6 +13,8 @@ use WP_Error;
 use WP_REST_Request;
 use function Network_Media_Library\with_media_site;
 
+require_once __DIR__ . '/class-rest-posts-controller-without-save-hook.php';
+
 /**
  * REST media tests.
  */
@@ -174,18 +176,9 @@ class Test_REST extends Multisite_Test_Case {
 		$request = new WP_REST_Request( 'GET', '/wp/v2/media/test-context' );
 		$request->set_query_params( [ 'post' => 123 ] );
 
-		$response = with_media_site(
-			function () use ( $request ) {
-				$original_site = $GLOBALS['current_blog'];
-
-				// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate a request bootstrapped on the media site.
-				$GLOBALS['current_blog'] = get_site( $this->media_site_id );
-				try {
-					return rest_do_request( $request );
-				} finally {
-					// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Reset the original site fixture.
-					$GLOBALS['current_blog'] = $original_site;
-				}
+		$response = $this->with_media_site_origin(
+			static function () use ( $request ) {
+				return rest_do_request( $request );
 			}
 		);
 
@@ -234,7 +227,30 @@ class Test_REST extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Missing IDs and non-image attachments return the normal REST error.
+	 * A write originating on the media site uses core's thumbnail handling.
+	 */
+	public function test_media_site_uses_core_featured_media_handling() {
+		list( $attachment_id ) = $this->create_media_image();
+
+		$this->with_media_site_origin(
+			function () use ( $attachment_id ) {
+				$this->log_in_as_editor();
+				$post_id = self::factory()->post->create();
+
+				$response = rest_do_request( $this->make_update_request( $post_id, -$attachment_id ) );
+				$this->assertSame( 200, $response->get_status() );
+				$this->assertSame( $attachment_id, $response->get_data()['featured_media'] );
+				$this->assertSame( $attachment_id, get_post_thumbnail_id( $post_id ) );
+
+				$response = rest_do_request( $this->make_update_request( $post_id, 0 ) );
+				$this->assertSame( 200, $response->get_status() );
+				$this->assertSame( 0, get_post_thumbnail_id( $post_id ) );
+			}
+		);
+	}
+
+	/**
+	 * Negative IDs, missing IDs, and non-image attachments return a REST error.
 	 */
 	public function test_invalid_featured_media_does_not_change_the_thumbnail() {
 		$this->log_in_as_editor();
@@ -248,11 +264,80 @@ class Test_REST extends Multisite_Test_Case {
 			}
 		);
 
-		foreach ( [ $document_id, $document_id + 1000 ] as $invalid_id ) {
+		foreach ( [ -$attachment_id, $document_id, $document_id + 1000 ] as $invalid_id ) {
 			$response = rest_do_request( $this->make_update_request( $post_id, $invalid_id ) );
 			$this->assertSame( 400, $response->get_status() );
 			$this->assertSame( 'rest_invalid_featured_media', $response->get_data()['code'] );
 			$this->assertSame( $attachment_id, get_post_thumbnail_id( $post_id ) );
+		}
+	}
+
+	/**
+	 * A controller that bypasses the save hook cannot report thumbnail success.
+	 */
+	public function test_custom_controller_without_save_hook_reports_thumbnail_failure() {
+		$this->log_in_as_editor();
+		list( $attachment_id ) = $this->create_media_image();
+		$post_type             = register_post_type(
+			'nml_test_post',
+			[
+				'show_in_rest'          => true,
+				'rest_controller_class' => REST_Posts_Controller_Without_Save_Hook::class,
+				'supports'              => [ 'title', 'thumbnail' ],
+			]
+		);
+
+		try {
+			$post_type->get_rest_controller()->register_routes();
+			$post_id = self::factory()->post->create( [ 'post_type' => $post_type->name ] );
+			$request = new WP_REST_Request( 'POST', '/wp/v2/nml_test_post/' . $post_id );
+			$request->set_body_params(
+				[
+					'title'          => 'Updated title',
+					'featured_media' => $attachment_id,
+				]
+			);
+
+			$response = rest_do_request( $request );
+			$this->assertSame( 'Updated title', get_post( $post_id )->post_title );
+			$this->assertSame( 0, get_post_thumbnail_id( $post_id ) );
+			$this->assertSame( 500, $response->get_status() );
+			$this->assertSame( 'rest_featured_media_not_saved', $response->get_data()['code'] );
+		} finally {
+			unregister_post_type( $post_type->name );
+		}
+	}
+
+	/**
+	 * A post type without thumbnail support ignores the extra request field.
+	 */
+	public function test_post_type_without_thumbnail_support_ignores_featured_media() {
+		$this->log_in_as_editor();
+		list( $attachment_id ) = $this->create_media_image();
+		$post_type             = register_post_type(
+			'nml_test_post',
+			[
+				'show_in_rest' => true,
+				'supports'     => [ 'title' ],
+			]
+		);
+
+		try {
+			$post_type->get_rest_controller()->register_routes();
+			$request = new WP_REST_Request( 'POST', '/wp/v2/nml_test_post' );
+			$request->set_body_params(
+				[
+					'title'          => 'Post without a thumbnail',
+					'featured_media' => $attachment_id,
+				]
+			);
+
+			$response = rest_do_request( $request );
+			$this->assertSame( 201, $response->get_status() );
+			$this->assertArrayNotHasKey( 'featured_media', $response->get_data() );
+			$this->assertSame( 0, get_post_thumbnail_id( $response->get_data()['id'] ) );
+		} finally {
+			unregister_post_type( $post_type->name );
 		}
 	}
 
@@ -289,6 +374,85 @@ class Test_REST extends Multisite_Test_Case {
 		} finally {
 			unset( $GLOBALS['wp_rest_additional_fields']['post']['nml_test_field'] );
 		}
+	}
+
+	/**
+	 * Embeds the author through the content site and avoids colliding local IDs.
+	 *
+	 * @dataProvider data_media_embed_permalink_structures
+	 *
+	 * @param string $content_structure Content site permalink structure.
+	 * @param string $media_structure   Media site permalink structure.
+	 */
+	public function test_media_collection_embeds_resolve_on_the_right_site( string $content_structure, string $media_structure ) {
+		$this->set_permalink_structure( $content_structure );
+		$author_id             = self::factory()->user->create( [ 'role' => 'author' ] );
+		list( $attachment_id ) = $this->create_media_image();
+		self::factory()->post->create( [ 'post_author' => $author_id ] );
+		$parent_id   = with_media_site(
+			static function () use ( $attachment_id, $author_id, $media_structure ) {
+				update_option( 'permalink_structure', $media_structure );
+				$parent_id = self::factory()->post->create( [ 'post_title' => 'Media site parent' ] );
+				wp_update_post(
+					[
+						'ID'          => $attachment_id,
+						'post_author' => $author_id,
+						'post_parent' => $parent_id,
+					]
+				);
+				return $parent_id;
+			}
+		);
+		$replies_url = with_media_site(
+			static function () use ( $attachment_id ) {
+				return add_query_arg( 'post', $attachment_id, rest_url( '/wp/v2/comments' ) );
+			}
+		);
+		self::factory()->post->create( [ 'import_id' => $parent_id ] );
+		self::factory()->post->create( [ 'import_id' => $attachment_id ] );
+		self::factory()->comment->create( [ 'comment_post_ID' => $attachment_id ] );
+
+		$request_method            = $_SERVER['REQUEST_METHOD'] ?? null;
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		$_GET['_embed']            = '1';
+		$_GET['_fields']           = 'id,_links,_embedded';
+		$_GET['include']           = $attachment_id;
+		try {
+			$server = rest_get_server();
+			$server->serve_request( '/wp/v2/media' );
+			$this->assertSame( 200, $server->status );
+			list( $media ) = json_decode( $server->sent_body, true );
+			$this->assertSame( $attachment_id, $media['id'] );
+			$this->assertSame( $author_id, $media['_embedded']['author'][0]['id'] ?? null );
+			$this->assertSame( rest_url( '/wp/v2/users/' . $author_id ), $media['_links']['author'][0]['href'] );
+			$this->assertSame( $replies_url, $media['_links']['replies'][0]['href'] );
+			$this->assertFalse( $media['_links']['replies'][0]['embeddable'] );
+			$this->assertArrayNotHasKey( 'replies', $media['_embedded'] );
+			$this->assertArrayNotHasKey( 'wp:attached-to', $media['_embedded'] );
+			$this->assertArrayNotHasKey( 'wp:attached-to', $media['_links'] );
+		} finally {
+			if ( null === $request_method ) {
+				unset( $_SERVER['REQUEST_METHOD'] );
+			} else {
+				$_SERVER['REQUEST_METHOD'] = $request_method;
+			}
+			unset( $_GET['_embed'], $_GET['_fields'], $_GET['include'] );
+			$this->set_permalink_structure();
+		}
+	}
+
+	/**
+	 * Covers matching and mixed REST URL formats across the two sites.
+	 *
+	 * @return array Permalink structure pairs.
+	 */
+	public function data_media_embed_permalink_structures(): array {
+		return [
+			'plain on both sites'        => [ '', '' ],
+			'pretty on both sites'       => [ '/%postname%/', '/%postname%/' ],
+			'pretty on the content site' => [ '/%postname%/', '' ],
+			'pretty on the media site'   => [ '', '/%postname%/' ],
+		];
 	}
 
 	/**
@@ -428,6 +592,29 @@ class Test_REST extends Multisite_Test_Case {
 	 */
 	private function log_in_as_editor() {
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+	}
+
+	/**
+	 * Runs a callback as if the request had bootstrapped on the media site.
+	 *
+	 * @param callable $callback Callback to run.
+	 * @return mixed Callback result.
+	 */
+	private function with_media_site_origin( callable $callback ) {
+		return with_media_site(
+			function () use ( $callback ) {
+				$original_site = $GLOBALS['current_blog'];
+
+				// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate the media site request origin.
+				$GLOBALS['current_blog'] = get_site( $this->media_site_id );
+				try {
+					return $callback();
+				} finally {
+					// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Reset the original site fixture.
+					$GLOBALS['current_blog'] = $original_site;
+				}
+			}
+		);
 	}
 
 	/**
