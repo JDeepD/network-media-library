@@ -1,6 +1,6 @@
 <?php
 /**
- * Attachment images, galleries, and content images.
+ * Attachment images, featured images, galleries, and content images.
  *
  * @package network-media-library
  */
@@ -78,6 +78,58 @@ function filter_wp_get_attachment_image_src( $image, $attachment_id, $size, $ico
 	);
 }
 add_filter( 'wp_get_attachment_image_src', __NAMESPACE__ . '\filter_wp_get_attachment_image_src', 999, 4 );
+
+/**
+ * Switches to the network media library site while core renders a featured image from it.
+ *
+ * Core fires `begin_fetch_post_thumbnail_html` and `end_fetch_post_thumbnail_html` around `wp_get_attachment_image()`
+ * in `get_the_post_thumbnail()`, so the alt text, srcset, sizes and attributes come from the media site. This runs
+ * last so other callbacks on the action run on the local site.
+ *
+ * @param int $post_id      The post ID.
+ * @param int $thumbnail_id The post thumbnail ID.
+ */
+function begin_post_thumbnail( $post_id, $thumbnail_id ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the action callback signature.
+	$switch = should_switch_for_attachment( $thumbnail_id );
+
+	if ( $switch ) {
+		switch_to_media_site();
+	}
+
+	post_thumbnail_switched( $switch );
+}
+add_action( 'begin_fetch_post_thumbnail_html', __NAMESPACE__ . '\begin_post_thumbnail', PHP_INT_MAX, 2 );
+
+/**
+ * Restores the site after core renders a featured image, if its start switched to the media site.
+ */
+function end_post_thumbnail() {
+	if ( post_thumbnail_switched() ) {
+		restore_current_blog();
+	}
+}
+add_action( 'end_fetch_post_thumbnail_html', __NAMESPACE__ . '\end_post_thumbnail', PHP_INT_MIN, 0 );
+
+/**
+ * Records whether a featured image that starts rendering switched, or takes the record of the latest one.
+ *
+ * Featured images can nest, so the records form a stack. Finishing a featured image that never started
+ * reports no switch.
+ *
+ * @param bool|null $switched Whether the featured image that starts rendering switched, or null when one finishes.
+ * @return bool Whether the featured image switched.
+ */
+function post_thumbnail_switched( $switched = null ): bool {
+	static $stack = [];
+
+	if ( null === $switched ) {
+		return (bool) array_pop( $stack );
+	}
+
+	$stack[] = $switched;
+
+	return $switched;
+}
 
 /**
  * Filters the default gallery shortcode output so it shows media from the network media library site.

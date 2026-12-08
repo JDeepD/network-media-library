@@ -171,6 +171,80 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * A featured image from the media site gets its alt text, srcset and sizes.
+	 */
+	public function test_post_thumbnail_uses_media_site_attributes() {
+		list( $attachment_id ) = $this->create_media_image();
+		$medium_url            = $this->get_media_image_url( $attachment_id, 'medium' );
+		$full_url              = $this->get_media_image_url( $attachment_id, 'full' );
+		$post_id               = self::factory()->post->create();
+
+		$this->update_media_meta( $attachment_id, '_wp_attachment_image_alt', 'A canola field' );
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		$html = get_the_post_thumbnail( $post_id, 'medium' );
+
+		$this->assertStringContainsString( 'src="' . esc_url( $medium_url ) . '"', $html );
+		$this->assertStringContainsString( 'alt="A canola field"', $html );
+		$this->assertStringContainsString( 'srcset="' . esc_url( $medium_url ) . ' 300w, ' . esc_url( $full_url ) . ' 640w"', $html );
+		$this->assertStringContainsString( '(max-width: 300px) 100vw, 300px"', $html );
+		$this->assertStringContainsString( 'wp-post-image', $html );
+	}
+
+	/**
+	 * The end of a post thumbnail only restores a switch that its start made.
+	 */
+	public function test_post_thumbnail_end_restores_only_its_own_switch() {
+		$other_site_id = self::factory()->blog->create();
+
+		switch_to_blog( $other_site_id );
+		do_action( 'end_fetch_post_thumbnail_html', 1, 2, 'thumbnail' );
+		$current = get_current_blog_id();
+		restore_current_blog();
+
+		$this->assertSame( $other_site_id, $current );
+	}
+
+	/**
+	 * A featured image the site marks as local is rendered without switching.
+	 */
+	public function test_post_thumbnail_marked_local_does_not_switch() {
+		$filter = static function () {
+			return false;
+		};
+
+		add_filter( 'network-media-library/is_media_site_attachment', $filter );
+		do_action( 'begin_fetch_post_thumbnail_html', 1, 2, 'thumbnail' );
+		$current = get_current_blog_id();
+		do_action( 'end_fetch_post_thumbnail_html', 1, 2, 'thumbnail' );
+		remove_filter( 'network-media-library/is_media_site_attachment', $filter );
+
+		$this->assertSame( $this->content_site_id, $current );
+	}
+
+	/**
+	 * A request on the media site renders featured images without switching.
+	 */
+	public function test_post_thumbnail_on_the_media_site_does_not_switch() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+
+		$this->on_media_site_request(
+			function () use ( $attachment_id, $url ) {
+				$post_id  = self::factory()->post->create();
+				$switches = new \MockAction();
+				set_post_thumbnail( $post_id, $attachment_id );
+
+				add_action( 'switch_blog', [ $switches, 'action' ] );
+				$html = get_the_post_thumbnail( $post_id, 'full' );
+				remove_action( 'switch_blog', [ $switches, 'action' ] );
+
+				$this->assertSame( 0, $switches->get_call_count() );
+				$this->assertStringContainsString( 'src="' . esc_url( $url ) . '"', $html );
+			}
+		);
+	}
+
+	/**
 	 * Image downsizing for a media site ID runs on the media site without local lookups.
 	 */
 	public function test_image_downsize_runs_switched_and_skips_local_lookups() {
@@ -293,6 +367,22 @@ class Test_Rendering extends Multisite_Test_Case {
 			$GLOBALS['current_blog'] = $content_site;
 			restore_current_blog();
 		}
+	}
+
+	/**
+	 * Updates post meta on the media site.
+	 *
+	 * @param int    $post_id  Post ID.
+	 * @param string $meta_key Meta key.
+	 * @param mixed  $value    Meta value.
+	 */
+	private function update_media_meta( $post_id, $meta_key, $value ) {
+		with_blog(
+			$this->media_site_id,
+			static function () use ( $post_id, $meta_key, $value ) {
+				update_post_meta( $post_id, $meta_key, $value );
+			}
+		);
 	}
 
 	/**
