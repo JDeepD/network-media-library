@@ -73,6 +73,37 @@ add_action( 'load-async-upload.php', __NAMESPACE__ . '\prevent_attaching', 0 );
 add_action( 'wp_ajax_upload-attachment', __NAMESPACE__ . '\prevent_attaching', 0 );
 
 /**
+ * Uploads a file submitted through the built-in HTML form.
+ */
+function handle_browser_upload() {
+	// The nonce is checked before processing the upload.
+	// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Identify the upload form submission.
+	if ( is_media_site() || ! isset( $_POST['html-upload'] ) || empty( $_FILES ) ) {
+		return;
+	}
+
+	if ( ! current_user_can( 'upload_files' ) ) {
+		wp_die( esc_html__( 'Sorry, you are not allowed to upload files.' ) );
+	}
+
+	check_admin_referer( 'media-form' );
+	prevent_attaching();
+	$upload_id = with_media_site(
+		static function () {
+			return media_handle_upload( 'async-upload', 0 );
+		}
+	);
+
+	if ( is_wp_error( $upload_id ) ) {
+		wp_die( esc_html( $upload_id->get_error_message() ) );
+	}
+
+	wp_safe_redirect( admin_url( 'upload.php' ) );
+	exit;
+}
+add_action( 'load-media-new.php', __NAMESPACE__ . '\handle_browser_upload', 0 );
+
+/**
  * Redirects Media screen requests on non-media sites to grid mode.
  *
  * Grid mode lists the media site's attachments through the switched `query-attachments` action.

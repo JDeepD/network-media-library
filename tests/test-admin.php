@@ -72,6 +72,32 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
+	 * An HTML upload uses the shared library and drops the cross-site parent.
+	 */
+	public function test_browser_uploader_handles_file_on_media_site() {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'author' ] ) );
+		$_REQUEST['_wpnonce']   = wp_create_nonce( 'media-form' );
+		$_REQUEST['post_id']    = 99;
+		$_POST['html-upload']   = 'Upload';
+		$_FILES['async-upload'] = [ 'name' => 'browser-upload.jpg' ];
+		$verify                 = function () {
+			$this->assertSame( $this->media_site_id, get_current_blog_id() );
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Inspect the simulated upload request.
+			$this->assertArrayNotHasKey( 'post_id', $_REQUEST );
+			throw new \RuntimeException( 'Upload reached the media site' );
+		};
+		add_filter( 'wp_handle_upload_prefilter', $verify );
+
+		try {
+			$this->expectExceptionMessage( 'Upload reached the media site' );
+			do_action( 'load-media-new.php' );
+		} finally {
+			unset( $_POST['html-upload'], $_REQUEST['_wpnonce'], $_REQUEST['post_id'], $_FILES['async-upload'] );
+			remove_filter( 'wp_handle_upload_prefilter', $verify );
+		}
+	}
+
+	/**
 	 * Mixed local-post and media-site AJAX actions are not switched.
 	 */
 	public function test_mixed_context_ajax_actions_are_not_switched() {
