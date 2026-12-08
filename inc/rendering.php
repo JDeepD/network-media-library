@@ -103,25 +103,136 @@ function filter_post_gallery( string $output, array $attr, int $instance ): stri
 add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
 
 /**
- * Filters 'img' elements in post content to add 'srcset' and 'sizes' attributes.
+ * Filters img and iframe tags in content, using the network media library site for its images.
  *
- * @see wp_make_content_images_responsive()
+ * This replaces core's `wp_filter_content_tags()` callback. Images with a `wp-image-{ID}` class that refers to the
+ * media site get their width, height, srcset and sizes from the media site, with one switch for the whole content.
+ * Images the `network-media-library/is_media_site_attachment` filter marks as local get theirs from the local site.
  *
- * @param string $content The raw post content to be filtered.
- * @return string Converted content with 'srcset' and 'sizes' attributes added to images.
+ * @param string      $content The HTML content to be filtered.
+ * @param string|null $context Optional. Additional context to pass to the filters. Defaults to the current filter.
+ * @return string Converted content with images modified.
  */
-function make_content_images_responsive( $content ) {
-	if ( is_media_site() ) {
+function filter_content_tags( $content, $context = null ) {
+	if ( null === $context ) {
+		$context = current_filter();
+	}
+
+	/*
+	 * wp_trim_excerpt() unhooks wp_filter_content_tags() and do_blocks() while it renders content for an excerpt,
+	 * because the excerpt strips the tags. It can't unhook this replacement, so skip that run in the same way.
+	 */
+	if ( 'the_content' === $context && doing_filter( 'get_the_excerpt' ) && false === has_filter( 'the_content', 'do_blocks' ) ) {
 		return $content;
 	}
 
+	if ( is_media_site() || get_site_id() === get_current_blog_id() || ! is_string( $content ) || ! preg_match_all( '/<img\s[^>]+>/', $content, $matches ) ) {
+		return wp_filter_content_tags( $content, $context );
+	}
+
+	$local_images     = [];
+	$has_media_images = false;
+
+	foreach ( $matches[0] as $image ) {
+		$attachment_id = preg_match( '/wp-image-([0-9]+)/i', $image, $class_id ) ? absint( $class_id[1] ) : 0;
+
+		if ( ! $attachment_id ) {
+			continue;
+		}
+
+		if ( is_media_site_attachment( $attachment_id ) ) {
+			$has_media_images = true;
+		} else {
+			$local_images[ $image ] = $attachment_id;
+		}
+	}
+
+	if ( ! $has_media_images ) {
+		return wp_filter_content_tags( $content, $context );
+	}
+
+	if ( $local_images ) {
+		$content = add_local_image_attributes( $content, $context, $local_images );
+	}
+
 	return with_media_site(
-		static function () use ( $content ) {
-			// phpcs:ignore WordPress.WP.DeprecatedFunctions.wp_make_content_images_responsiveFound -- Retain the existing wrapper for older WordPress versions.
-			return wp_make_content_images_responsive( $content );
+		static function () use ( $content, $context, $local_images ) {
+			if ( ! $local_images ) {
+				return wp_filter_content_tags( $content, $context );
+			}
+
+			// Don't look up local images on the media site, where their IDs belong to other attachments.
+			$skip_local_images = static function ( $add, $image, $context, $attachment_id ) use ( $local_images ) {
+				return in_array( $attachment_id, $local_images, true ) ? false : $add;
+			};
+
+			add_filter( 'wp_img_tag_add_width_and_height_attr', $skip_local_images, PHP_INT_MAX, 4 );
+			add_filter( 'wp_img_tag_add_srcset_and_sizes_attr', $skip_local_images, PHP_INT_MAX, 4 );
+
+			try {
+				return wp_filter_content_tags( $content, $context );
+			} finally {
+				remove_filter( 'wp_img_tag_add_width_and_height_attr', $skip_local_images, PHP_INT_MAX );
+				remove_filter( 'wp_img_tag_add_srcset_and_sizes_attr', $skip_local_images, PHP_INT_MAX );
+			}
 		}
 	);
 }
 
-remove_filter( 'the_content', 'wp_make_content_images_responsive' );
-add_filter( 'the_content', __NAMESPACE__ . '\make_content_images_responsive' );
+/**
+ * Adds width, height, srcset and sizes attributes to images stored on the local site, as core does.
+ *
+ * @param string $content The HTML content.
+ * @param string $context Additional context to pass to the filters.
+ * @param int[]  $images  Attachment IDs of local images, keyed by img tag.
+ * @return string Content with the local images modified.
+ */
+function add_local_image_attributes( string $content, $context, array $images ): string {
+	$attachment_ids = array_unique( array_values( $images ) );
+
+	if ( count( $attachment_ids ) > 1 ) {
+		_prime_post_caches( $attachment_ids, false, true );
+	}
+
+	foreach ( $images as $image => $attachment_id ) {
+		$filtered_image = $image;
+
+		if ( false === strpos( $filtered_image, ' width=' ) && false === strpos( $filtered_image, ' height=' ) ) {
+			$filtered_image = wp_img_tag_add_width_and_height_attr( $filtered_image, $context, $attachment_id );
+		}
+
+		if ( false === strpos( $filtered_image, ' srcset=' ) ) {
+			$filtered_image = wp_img_tag_add_srcset_and_sizes_attr( $filtered_image, $context, $attachment_id );
+		}
+
+		if ( $filtered_image !== $image ) {
+			$content = str_replace( $image, $filtered_image, $content );
+		}
+	}
+
+	return $content;
+}
+
+/**
+ * Replaces core's `wp_filter_content_tags()` callback with `filter_content_tags()` at the same priority.
+ *
+ * This runs late so that a theme or plugin which removes core's callback while loading keeps it removed. To turn
+ * off content image filtering after this, remove `Network_Media_Library\filter_content_tags` instead.
+ */
+function replace_content_tags_filter() {
+	foreach ( [ 'the_content', 'the_excerpt', 'widget_text_content', 'widget_block_content' ] as $hook ) {
+		$priority = has_filter( $hook, 'wp_filter_content_tags' );
+
+		if ( false === $priority ) {
+			continue;
+		}
+
+		remove_filter( $hook, 'wp_filter_content_tags', $priority );
+		add_filter( $hook, __NAMESPACE__ . '\filter_content_tags', $priority );
+	}
+}
+if ( did_action( 'wp_loaded' ) ) {
+	replace_content_tags_filter();
+} else {
+	add_action( 'wp_loaded', __NAMESPACE__ . '\replace_content_tags_filter' );
+}

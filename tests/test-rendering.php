@@ -67,6 +67,110 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Returns the content hooks on which core filters img tags.
+	 *
+	 * @return array[] Hook names.
+	 */
+	public function data_content_hooks() {
+		return [
+			'the_content'          => [ 'the_content' ],
+			'the_excerpt'          => [ 'the_excerpt' ],
+			'widget_text_content'  => [ 'widget_text_content' ],
+			'widget_block_content' => [ 'widget_block_content' ],
+		];
+	}
+
+	/**
+	 * Content images from the media site get srcset, sizes, width and height on every content hook.
+	 *
+	 * @dataProvider data_content_hooks
+	 *
+	 * @param string $hook Content hook name.
+	 */
+	public function test_content_images_get_media_site_attributes( $hook ) {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$medium_url                  = $this->get_media_image_url( $attachment_id, 'medium' );
+		$tag_filter                  = new \MockAction();
+
+		add_filter( 'wp_content_img_tag', [ $tag_filter, 'filter' ] );
+		$html = apply_filters( $hook, '<p><img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" /></p>' );
+
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
+		$this->assertStringContainsString( 'srcset="', $html );
+		$this->assertStringContainsString( esc_url( $medium_url ) . ' 300w', $html );
+		$this->assertStringContainsString( 'sizes="', $html );
+		$this->assertSame( 1, $tag_filter->get_call_count(), 'Each content image should be filtered once.' );
+	}
+
+	/**
+	 * Images uploaded to the content site before the plugin keep their own srcset next to media site images.
+	 */
+	public function test_content_images_from_the_local_site_use_local_attributes() {
+		list( $media_id, $media_url )    = $this->create_media_image();
+		list( $local_id, $local_url )    = $this->create_local_image( $media_id );
+		$media_medium_url                = $this->get_media_image_url( $media_id, 'medium' );
+		$is_media_site_attachment_filter = static function ( $is_media, $attachment_id ) use ( $local_id ) {
+			return $local_id === $attachment_id ? false : $is_media;
+		};
+
+		add_filter( 'network-media-library/is_media_site_attachment', $is_media_site_attachment_filter, 10, 2 );
+		$local_medium_url = wp_get_attachment_image_url( $local_id, 'medium' );
+		$html             = apply_filters(
+			'the_content',
+			'<img src="' . esc_url( $local_url ) . '" alt="" class="wp-image-' . $local_id . '" />' .
+			'<img src="' . esc_url( $media_url ) . '" alt="" class="wp-image-' . $media_id . '" />'
+		);
+		remove_filter( 'network-media-library/is_media_site_attachment', $is_media_site_attachment_filter, 10 );
+
+		$this->assertNotFalse( $local_medium_url );
+		$this->assertStringContainsString( esc_url( $local_medium_url ) . ' 300w', $html );
+		$this->assertStringContainsString( esc_url( $media_medium_url ) . ' 300w', $html );
+		$this->assertSame( 2, substr_count( $html, 'width="640" height="480"' ) );
+	}
+
+	/**
+	 * Building an excerpt from content skips img tag filtering, as core does.
+	 */
+	public function test_excerpt_from_content_skips_content_tags() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$post_id                     = self::factory()->post->create(
+			[
+				'post_content' => '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" /> Words.',
+				'post_excerpt' => '',
+			]
+		);
+		$tag_filter                  = new \MockAction();
+
+		add_filter( 'wp_content_img_tag', [ $tag_filter, 'filter' ] );
+		$excerpt = get_the_excerpt( $post_id );
+
+		$this->assertSame( 'Words.', trim( $excerpt ) );
+		$this->assertSame( 0, $tag_filter->get_call_count() );
+		$this->assertSame( 12, has_filter( 'the_content', 'Network_Media_Library\\filter_content_tags' ) );
+	}
+
+	/**
+	 * A request on the media site filters content images as core does, without switching.
+	 */
+	public function test_content_images_on_the_media_site_do_not_switch() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+
+		$html = $this->on_media_site_request(
+			function () use ( $attachment_id, $url ) {
+				$switches = new \MockAction();
+				add_action( 'switch_blog', [ $switches, 'action' ] );
+				$html = apply_filters( 'the_content', '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />' );
+				remove_action( 'switch_blog', [ $switches, 'action' ] );
+				$this->assertSame( 0, $switches->get_call_count() );
+
+				return $html;
+			}
+		);
+
+		$this->assertStringContainsString( 'srcset="', $html );
+	}
+
+	/**
 	 * Image downsizing for a media site ID runs on the media site without local lookups.
 	 */
 	public function test_image_downsize_runs_switched_and_skips_local_lookups() {
@@ -171,6 +275,27 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Runs a callback as if the request had started on the media site.
+	 *
+	 * @param callable $callback Callback.
+	 * @return mixed The callback result.
+	 */
+	private function on_media_site_request( callable $callback ) {
+		$content_site = $GLOBALS['current_blog'];
+
+		switch_to_blog( $this->media_site_id );
+		// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate a request on the media site.
+		$GLOBALS['current_blog'] = get_site( $this->media_site_id );
+		try {
+			return $callback();
+		} finally {
+			// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the simulated request site.
+			$GLOBALS['current_blog'] = $content_site;
+			restore_current_blog();
+		}
+	}
+
+	/**
 	 * Returns an image URL computed on the media site.
 	 *
 	 * @param int    $attachment_id Attachment ID.
@@ -220,5 +345,20 @@ class Test_Rendering extends Multisite_Test_Case {
 				);
 			}
 		);
+	}
+
+	/**
+	 * Creates an image attachment on the content site with an ID that differs from a media site ID.
+	 *
+	 * @param int $media_id Media site attachment ID to avoid.
+	 * @return array The attachment ID and its upload URL.
+	 */
+	private function create_local_image( $media_id ) {
+		do {
+			$attachment_id = self::factory()->attachment->create_upload_object( DIR_TESTDATA . '/images/canola.jpg' );
+			$this->assertIsInt( $attachment_id );
+		} while ( $media_id === $attachment_id );
+
+		return [ $attachment_id, wp_get_attachment_url( $attachment_id ) ];
 	}
 }
