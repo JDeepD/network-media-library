@@ -226,14 +226,7 @@ class Test_Capabilities extends Multisite_Test_Case {
 		$request->set_query_params( [ '_fields' => 'title' ] );
 		$request->set_body_params( [ 'title' => 'Updated attachment title' ] );
 
-		try {
-			$response = rest_get_server()->dispatch( $request );
-		} finally {
-			// This branch's REST routing hook may leave the media site switched.
-			if ( get_current_blog_id() === $this->media_site_id ) {
-				restore_current_blog();
-			}
-		}
+		$response = rest_get_server()->dispatch( $request );
 
 		$this->assertSame( $status, $response->get_status() );
 		if ( 403 === $status ) {
@@ -283,14 +276,7 @@ class Test_Capabilities extends Multisite_Test_Case {
 		$request = new WP_REST_Request( 'DELETE', '/wp/v2/media/' . $attachment_id );
 		$request->set_query_params( [ 'force' => true ] );
 
-		try {
-			$response = rest_get_server()->dispatch( $request );
-		} finally {
-			// Restore the blog if the REST routing hook left it switched.
-			if ( get_current_blog_id() === $this->media_site_id ) {
-				restore_current_blog();
-			}
-		}
+		$response = rest_get_server()->dispatch( $request );
 
 		$this->assertSame( 403, $response->get_status() );
 		$this->assertSame( 'rest_cannot_delete', $response->get_data()['code'] );
