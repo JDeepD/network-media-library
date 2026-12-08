@@ -423,6 +423,245 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Content sites read the media site's image-size options in at most one blog switch per request.
+	 */
+	public function test_image_size_options_sync_from_media_site_with_single_switch() {
+		update_option( 'thumbnail_size_w', 111 );
+		update_option( 'thumbnail_size_h', 112 );
+		update_option( 'thumbnail_crop', '1' );
+		update_option( 'medium_size_w', 222 );
+		update_option( 'medium_crop', '1' );
+		update_option( 'large_size_w', 999 );
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			update_option( 'thumbnail_size_w', 200 );
+			update_option( 'thumbnail_size_h', 250 );
+			update_option( 'thumbnail_crop', '' );
+			update_option( 'medium_size_w', 450 );
+			update_option( 'medium_size_h', 400 );
+			delete_option( 'medium_crop' );
+			update_option( 'medium_large_size_w', 800 );
+			update_option( 'medium_large_size_h', 0 );
+			update_option( 'large_size_w', 1400 );
+			update_option( 'large_size_h', 1200 );
+			update_option( 'large_crop', '1' );
+		} finally {
+			restore_current_blog();
+		}
+
+		$switches     = 0;
+		$count_switch = function ( $new_blog_id ) use ( &$switches ) {
+			if ( (int) $new_blog_id === $this->media_site_id ) {
+				++$switches;
+			}
+		};
+
+		add_action( 'switch_blog', $count_switch );
+		try {
+			$this->assertSame( 200, (int) get_option( 'thumbnail_size_w' ) );
+			$this->assertSame( 250, (int) get_option( 'thumbnail_size_h' ) );
+			$this->assertSame( '', get_option( 'thumbnail_crop' ) );
+			$this->assertSame( 450, (int) get_option( 'medium_size_w' ) );
+			$this->assertSame( 400, (int) get_option( 'medium_size_h' ) );
+			$this->assertFalse( get_option( 'medium_crop' ) );
+			$this->assertSame( 'fallback', get_option( 'medium_crop', 'fallback' ) );
+			$this->assertSame( 800, (int) get_option( 'medium_large_size_w' ) );
+			$this->assertSame( 0, (int) get_option( 'medium_large_size_h' ) );
+			$this->assertFalse( get_option( 'medium_large_crop' ) );
+			$this->assertSame( 1400, (int) get_option( 'large_size_w' ) );
+			$this->assertSame( 1200, (int) get_option( 'large_size_h' ) );
+			$this->assertSame( '1', get_option( 'large_crop' ) );
+		} finally {
+			remove_action( 'switch_blog', $count_switch );
+		}
+
+		$this->assertSame( 1, $switches );
+
+		// Per-request theme sizes remain unaffected while core sizes reflect the media site.
+		add_image_size( 'nml-custom-test-size', 640, 360, true );
+		try {
+			$subsizes = wp_get_registered_image_subsizes();
+			$this->assertSame( 200, $subsizes['thumbnail']['width'] );
+			$this->assertFalse( $subsizes['thumbnail']['crop'] );
+			$this->assertFalse( $subsizes['medium']['crop'] );
+			$this->assertTrue( $subsizes['large']['crop'] );
+			$this->assertSame( 640, $subsizes['nml-custom-test-size']['width'] );
+		} finally {
+			remove_image_size( 'nml-custom-test-size' );
+		}
+	}
+
+	/**
+	 * Updating an image-size option on the media site refreshes the cached value on content sites.
+	 */
+	public function test_image_size_options_cache_invalidates_on_media_site_update() {
+		switch_to_blog( $this->media_site_id );
+		try {
+			update_option( 'thumbnail_size_w', 180 );
+		} finally {
+			restore_current_blog();
+		}
+
+		$this->assertSame( 180, (int) get_option( 'thumbnail_size_w' ) );
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			update_option( 'thumbnail_size_w', 320 );
+		} finally {
+			restore_current_blog();
+		}
+
+		$this->assertSame( 320, (int) get_option( 'thumbnail_size_w' ) );
+
+		// Earlier pre_option filters can still override the synced value.
+		$override = static function () {
+			return 555;
+		};
+		add_filter( 'pre_option_thumbnail_size_w', $override, 5 );
+		try {
+			$this->assertSame( 555, get_option( 'thumbnail_size_w' ) );
+		} finally {
+			remove_filter( 'pre_option_thumbnail_size_w', $override, 5 );
+		}
+	}
+
+	/**
+	 * Settings -> Media strips image-size writes from allowed_options and shows a tailored notice on non-media sites.
+	 */
+	public function test_media_settings_screen_notice_and_allowed_options() {
+		$allowed = apply_filters(
+			'allowed_options',
+			[
+				'media' => [
+					'thumbnail_size_w',
+					'thumbnail_size_h',
+					'thumbnail_crop',
+					'medium_size_w',
+					'medium_size_h',
+					'large_size_w',
+					'large_size_h',
+					'image_default_size',
+					'image_default_align',
+					'image_default_link_type',
+					'custom_plugin_media_option',
+				],
+			]
+		);
+
+		$this->assertSame(
+			[
+				'image_default_size',
+				'image_default_align',
+				'image_default_link_type',
+				'custom_plugin_media_option',
+			],
+			array_values( $allowed['media'] )
+		);
+
+		$previous_screen = $GLOBALS['current_screen'] ?? null;
+		set_current_screen( 'options-media' );
+
+		$subsite_admin = self::factory()->user->create( [ 'role' => 'administrator' ] );
+		$super_admin   = self::factory()->user->create( [ 'role' => 'administrator' ] );
+		grant_super_admin( $super_admin );
+
+		try {
+			wp_set_current_user( $subsite_admin );
+			ob_start();
+			do_action( 'admin_notices' );
+			$subsite_notice = ob_get_clean();
+
+			$this->assertStringContainsString( 'notice-info', $subsite_notice );
+			$this->assertStringContainsString( 'add_image_size()', $subsite_notice );
+			$this->assertStringNotContainsString( 'options-media.php', $subsite_notice );
+
+			// Use a fresh media-site option cache state by changing values before measuring switches.
+			switch_to_blog( $this->media_site_id );
+			try {
+				update_option( 'thumbnail_size_w', 210 );
+				update_option( 'medium_size_w', 420 );
+				update_option( 'large_size_w', 1280 );
+			} finally {
+				restore_current_blog();
+			}
+
+			$switches     = 0;
+			$count_switch = function ( $new_blog_id ) use ( &$switches ) {
+				if ( (int) $new_blog_id === $this->media_site_id ) {
+					++$switches;
+				}
+			};
+
+			wp_set_current_user( $super_admin );
+			add_action( 'switch_blog', $count_switch );
+			try {
+				ob_start();
+				do_action( 'admin_notices' );
+				$super_notice = ob_get_clean();
+
+				$this->assertSame( 210, (int) get_option( 'thumbnail_size_w' ) );
+				$this->assertSame( 420, (int) get_option( 'medium_size_w' ) );
+				$this->assertSame( 1280, (int) get_option( 'large_size_w' ) );
+			} finally {
+				remove_action( 'switch_blog', $count_switch );
+			}
+
+			$this->assertSame( 1, $switches );
+			$this->assertStringContainsString( 'options-media.php', $super_notice );
+
+			ob_start();
+			do_action( 'admin_footer-options-media.php' );
+			$footer_script = ob_get_clean();
+			$this->assertStringContainsString( 'thumbnail_size_w', $footer_script );
+			$this->assertStringContainsString( 'field.disabled = true', $footer_script );
+
+			// Other admin screens do not show the notice.
+			set_current_screen( 'edit' );
+			ob_start();
+			do_action( 'admin_notices' );
+			$this->assertSame( '', ob_get_clean() );
+		} finally {
+			revoke_super_admin( $super_admin );
+			// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the test screen context.
+			$GLOBALS['current_screen'] = $previous_screen;
+		}
+	}
+
+	/**
+	 * Image-size options, allowed_options, and admin notices are unchanged on the media site itself.
+	 */
+	public function test_media_settings_are_unchanged_on_media_site() {
+		update_option( 'thumbnail_size_w', 175 );
+
+		$previous_screen = $GLOBALS['current_screen'] ?? null;
+		set_current_screen( 'options-media' );
+
+		try {
+			$result = $this->as_media_site_request(
+				static function () {
+					ob_start();
+					do_action( 'admin_notices' );
+					$notice = ob_get_clean();
+
+					return [
+						'width'   => (int) get_option( 'thumbnail_size_w' ),
+						'allowed' => apply_filters( 'allowed_options', [ 'media' => [ 'thumbnail_size_w' ] ] ),
+						'notice'  => $notice,
+					];
+				}
+			);
+		} finally {
+			// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the test screen context.
+			$GLOBALS['current_screen'] = $previous_screen;
+		}
+
+		$this->assertSame( 175, $result['width'] );
+		$this->assertSame( [ 'thumbnail_size_w' ], $result['allowed']['media'] );
+		$this->assertSame( '', $result['notice'] );
+	}
+
+	/**
 	 * Creates an attachment record on the media site.
 	 *
 	 * @param array $args Optional attachment arguments.

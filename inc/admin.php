@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+use stdClass;
 use WP_Post;
 
 /**
@@ -20,6 +21,29 @@ use WP_Post;
  * @var string
  */
 const CACHE_GROUP = 'network-media-library';
+
+/**
+ * Core image-size option names synchronized from the network media library site.
+ *
+ * Theme- and plugin-registered sizes created with `add_image_size()` live in memory
+ * per request and are not affected by these options.
+ *
+ * @var string[]
+ */
+const IMAGE_SIZE_OPTIONS = [
+	'thumbnail_size_w',
+	'thumbnail_size_h',
+	'thumbnail_crop',
+	'medium_size_w',
+	'medium_size_h',
+	'medium_crop',
+	'medium_large_size_w',
+	'medium_large_size_h',
+	'medium_large_crop',
+	'large_size_w',
+	'large_size_h',
+	'large_crop',
+];
 
 /**
  * Prevents attempts to attach an attachment to a post ID during upload.
@@ -386,3 +410,280 @@ function filter_media_library_show_video_playlist( $show ) {
 	return media_site_has_attachment_mime_prefix( 'video' );
 }
 add_filter( 'media_library_show_video_playlist', __NAMESPACE__ . '\filter_media_library_show_video_playlist', 999 );
+
+/**
+ * Manages the per-request cache of media-site image-size options.
+ *
+ * @param string     $action  One of `get`, `set`, or `clear`.
+ * @param int        $site_id Media site ID.
+ * @param array|null $values  Option map when `$action` is `set`.
+ * @return array|null Cached option map on `get`, or null when uncached or on write actions.
+ */
+function image_size_options_cache( string $action, int $site_id, $values = null ) {
+	static $cache = [];
+
+	if ( 'set' === $action && is_array( $values ) ) {
+		$cache[ $site_id ] = $values;
+		return null;
+	}
+
+	if ( 'clear' === $action ) {
+		unset( $cache[ $site_id ] );
+		return null;
+	}
+
+	return $cache[ $site_id ] ?? null;
+}
+
+/**
+ * Returns all core image-size options from the media site in at most one switch per request.
+ *
+ * Options that do not exist on the media site are omitted from the returned array so callers
+ * can distinguish absent options from stored `0`, `''`, or `false` values.
+ *
+ * @return array|null Associative array of existing media-site image-size options, or null if unavailable.
+ */
+function get_media_site_image_size_options() {
+	static $loading = false;
+
+	if ( $loading || wp_installing() ) {
+		return null;
+	}
+
+	$media_site_id = get_site_id();
+	$cached        = image_size_options_cache( 'get', $media_site_id );
+
+	if ( null !== $cached ) {
+		return $cached;
+	}
+
+	if ( ! get_site( $media_site_id ) ) {
+		return null;
+	}
+
+	$read_options = static function () {
+		if ( function_exists( 'wp_prime_option_caches' ) ) {
+			wp_prime_option_caches( IMAGE_SIZE_OPTIONS );
+		}
+
+		$sentinel = new stdClass();
+		$values   = [];
+
+		foreach ( IMAGE_SIZE_OPTIONS as $option_name ) {
+			$value = get_option( $option_name, $sentinel );
+
+			if ( $value !== $sentinel ) {
+				$values[ $option_name ] = $value;
+			}
+		}
+
+		return $values;
+	};
+
+	$loading = true;
+	try {
+		if ( get_current_blog_id() === $media_site_id ) {
+			$values = $read_options();
+		} else {
+			$values = with_media_site( $read_options );
+		}
+	} finally {
+		$loading = false;
+	}
+
+	image_size_options_cache( 'set', $media_site_id, $values );
+
+	return $values;
+}
+
+/**
+ * Clears the per-request image-size option cache when a synced option changes on the media site.
+ *
+ * @param string $option Option name that was added, updated, or deleted.
+ */
+function invalidate_image_size_options_cache( $option ) {
+	if ( ! in_array( $option, IMAGE_SIZE_OPTIONS, true ) ) {
+		return;
+	}
+
+	$media_site_id = get_site_id();
+
+	if ( get_current_blog_id() === $media_site_id ) {
+		image_size_options_cache( 'clear', $media_site_id );
+	}
+}
+add_action( 'added_option', __NAMESPACE__ . '\invalidate_image_size_options_cache' );
+add_action( 'updated_option', __NAMESPACE__ . '\invalidate_image_size_options_cache' );
+add_action( 'deleted_option', __NAMESPACE__ . '\invalidate_image_size_options_cache' );
+
+/**
+ * Short-circuits core image-size option reads on non-media sites with media-site values.
+ *
+ * @param mixed  $pre_option    Value to return instead of the option value, or false to continue.
+ * @param string $option        Option name.
+ * @param mixed  $default_value Fallback value when the option does not exist.
+ * @return mixed Media-site option value, fallback default, or original `$pre_option`.
+ */
+function filter_pre_image_size_option( $pre_option, $option, $default_value = false ) {
+	if ( false !== $pre_option || is_media_site() || get_current_blog_id() === get_site_id() ) {
+		return $pre_option;
+	}
+
+	$options = get_media_site_image_size_options();
+
+	if ( null === $options ) {
+		return $pre_option;
+	}
+
+	if ( array_key_exists( $option, $options ) ) {
+		// Returning `false` cannot short-circuit `get_option()`; `filter_image_size_option()` handles that case.
+		return $options[ $option ];
+	}
+
+	return $default_value;
+}
+
+/**
+ * Masks stale local image-size rows when the corresponding option is absent or false on the media site.
+ *
+ * @param mixed  $value  Local option value retrieved from the database.
+ * @param string $option Option name.
+ * @return mixed Media-site option value, or false if the option does not exist on the media site.
+ */
+function filter_image_size_option( $value, $option ) {
+	if ( is_media_site() || get_current_blog_id() === get_site_id() ) {
+		return $value;
+	}
+
+	$options = get_media_site_image_size_options();
+
+	if ( null === $options ) {
+		return $value;
+	}
+
+	if ( array_key_exists( $option, $options ) ) {
+		return $options[ $option ];
+	}
+
+	return false;
+}
+
+/**
+ * Registers `pre_option_*` and `option_*` filters for core image-size options.
+ */
+function register_image_size_option_filters() {
+	foreach ( IMAGE_SIZE_OPTIONS as $option ) {
+		add_filter( 'pre_option_' . $option, __NAMESPACE__ . '\filter_pre_image_size_option', 10, 3 );
+		add_filter( 'option_' . $option, __NAMESPACE__ . '\filter_image_size_option', 10, 2 );
+	}
+}
+register_image_size_option_filters();
+
+/**
+ * Removes core image-size options from Settings -> Media saves on non-media sites.
+ *
+ * Keeps `image_default_*` and plugin-registered options editable while preventing silent
+ * writes to local image-size options that are overridden by the media site.
+ *
+ * @param array $allowed_options Allowed option lists grouped by settings page.
+ * @return array Filtered allowed options.
+ */
+function filter_allowed_media_options( array $allowed_options ): array {
+	if ( is_media_site() || empty( $allowed_options['media'] ) || ! is_array( $allowed_options['media'] ) ) {
+		return $allowed_options;
+	}
+
+	$allowed_options['media'] = array_values( array_diff( $allowed_options['media'], IMAGE_SIZE_OPTIONS ) );
+
+	return $allowed_options;
+}
+add_filter( 'allowed_options', __NAMESPACE__ . '\filter_allowed_media_options' );
+
+/**
+ * Displays an admin notice on Settings -> Media for non-media sites explaining synced image sizes.
+ */
+function render_media_settings_notice() {
+	if ( is_media_site() || ! is_admin() || ! function_exists( 'get_current_screen' ) ) {
+		return;
+	}
+
+	$screen = get_current_screen();
+
+	if ( ! $screen || 'options-media' !== $screen->id ) {
+		return;
+	}
+
+	$settings_url  = '';
+	$user_id       = get_current_user_id();
+	$media_site_id = get_site_id();
+
+	if ( $user_id && get_site( $media_site_id ) && ( is_super_admin( $user_id ) || is_user_member_of_blog( $user_id, $media_site_id ) ) ) {
+		$settings_url = with_media_site(
+			static function () {
+				// Prime the option cache during the same switch so form_option() needs no second switch.
+				get_media_site_image_size_options();
+
+				return current_user_can( 'manage_options' ) ? admin_url( 'options-media.php' ) : '';
+			}
+		);
+	}
+
+	if ( $settings_url ) {
+		$message = sprintf(
+			/* translators: 1: URL to the network media library site's Media Settings screen. 2: PHP function name wrapped in code tags. */
+			__( 'Image sizes are synced from the <a href="%1$s">network media library site</a> and cannot be changed here. Theme-registered sizes (%2$s) are configured per request and are not affected.', 'network-media-library' ),
+			esc_url( $settings_url ),
+			'<code>add_image_size()</code>'
+		);
+	} else {
+		$message = sprintf(
+			/* translators: %s: PHP function name wrapped in code tags. */
+			__( 'Image sizes are synced from the network media library site and cannot be changed here. Theme-registered sizes (%s) are configured per request and are not affected.', 'network-media-library' ),
+			'<code>add_image_size()</code>'
+		);
+	}
+
+	printf(
+		'<div class="notice notice-info"><p>%s</p></div>',
+		wp_kses(
+			$message,
+			[
+				'a'    => [ 'href' => [] ],
+				'code' => [],
+			]
+		)
+	);
+}
+add_action( 'admin_notices', __NAMESPACE__ . '\render_media_settings_notice' );
+
+/**
+ * Disables the hardcoded core image-size inputs on Settings -> Media for non-media sites.
+ */
+function disable_media_settings_inputs() {
+	if ( is_media_site() ) {
+		return;
+	}
+
+	$input_ids = [
+		'thumbnail_size_w',
+		'thumbnail_size_h',
+		'thumbnail_crop',
+		'medium_size_w',
+		'medium_size_h',
+		'large_size_w',
+		'large_size_h',
+	];
+	?>
+	<script>
+	( function( ids ) {
+		ids.forEach( function( id ) {
+			var field = document.getElementById( id );
+			if ( field ) {
+				field.disabled = true;
+			}
+		} );
+	} )( <?php echo wp_json_encode( $input_ids ); ?> );
+	</script>
+	<?php
+}
+add_action( 'admin_footer-options-media.php', __NAMESPACE__ . '\disable_media_settings_inputs' );
