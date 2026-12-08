@@ -359,50 +359,81 @@ function advance_post_thumbnail_render( string $step, $attachment_id, $size ): b
 }
 
 /**
- * Remembers the query whose loop started last, so its featured images can be loaded together.
+ * Tracks a loop that starts, with the site it runs on.
  *
  * @param WP_Query $query The query.
  */
-function remember_loop( $query ) {
-	latest_loop( $query );
+function start_loop( $query ) {
+	running_loops( $query, true );
 }
-add_action( 'loop_start', __NAMESPACE__ . '\remember_loop' );
+add_action( 'loop_start', __NAMESPACE__ . '\start_loop' );
 
 /**
- * Stores or returns the query whose loop started last.
+ * Stops tracking a loop that ends.
  *
- * @param WP_Query|null $query The query to store, or null to return the stored one.
- * @return WP_Query|null The query whose loop started last.
+ * @param WP_Query $query The query.
  */
-function latest_loop( $query = null ) {
-	static $latest = null;
+function end_loop( $query ) {
+	running_loops( $query, false );
+}
+add_action( 'loop_end', __NAMESPACE__ . '\end_loop' );
+
+/**
+ * Adds or removes a running loop, and returns the running loops.
+ *
+ * A loop that is left with `break` never fires `loop_end`, so it stays until its query is no longer in the loop.
+ *
+ * @param WP_Query|null $query   A query whose loop starts or ends, or null to read the loops.
+ * @param bool          $running Whether the query's loop starts.
+ * @return array[] Running loops, each with the query and the ID of the site it runs on, innermost last.
+ */
+function running_loops( $query = null, bool $running = false ): array {
+	static $loops = [];
 
 	if ( $query instanceof WP_Query ) {
-		$latest = $query;
+		$loops = array_filter(
+			$loops,
+			static function ( $loop ) use ( $query ) {
+				return $loop['query'] !== $query;
+			}
+		);
+
+		if ( $running ) {
+			$loops[] = [
+				'query' => $query,
+				'site'  => get_current_blog_id(),
+			];
+		}
 	}
 
-	return $latest;
+	$loops = array_values(
+		array_filter(
+			$loops,
+			static function ( $loop ) {
+				return $loop['query']->in_the_loop;
+			}
+		)
+	);
+
+	return $loops;
 }
 
 /**
- * Returns the queries whose loops are running.
+ * Returns the queries whose loops are running on the current site.
  *
- * Core only loads featured images for the main loop. This also covers the latest custom loop, such as the
- * Query Loop and Latest Posts blocks.
+ * This covers the main loop, custom loops, nested loops, and blocks that loop over a query, such as Query Loop and,
+ * from WordPress 7.1, Latest Posts. Posts listed without a loop, such as REST API collections, aren't covered.
  *
- * @return WP_Query[] Running queries.
+ * @return WP_Query[] Running queries, innermost last.
  */
 function get_running_loops(): array {
+	$site_id = get_current_blog_id();
 	$queries = [];
 
-	if ( in_the_loop() ) {
-		$queries[] = $GLOBALS['wp_query'];
-	}
-
-	$latest = latest_loop();
-
-	if ( $latest && $latest->in_the_loop && ! in_array( $latest, $queries, true ) ) {
-		$queries[] = $latest;
+	foreach ( running_loops() as $loop ) {
+		if ( $site_id === $loop['site'] ) {
+			$queries[] = $loop['query'];
+		}
 	}
 
 	return $queries;

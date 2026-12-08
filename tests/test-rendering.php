@@ -578,6 +578,61 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * An outer loop's featured images are loaded in one batch when a child loop ends before the first one renders.
+	 */
+	public function test_outer_loop_featured_images_load_in_one_batch_after_a_child_loop() {
+		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_loop_with_child_loop' ] );
+	}
+
+	/**
+	 * A running loop is loaded only for featured images rendered on the site it runs on.
+	 */
+	public function test_running_loop_loads_only_on_its_own_site() {
+		$query                 = new WP_Query( $this->get_query_args( $this->create_posts_with_media_thumbnails( 2 ) ) );
+		$other_site_id         = self::factory()->blog->create();
+		list( $attachment_id ) = $this->create_media_image();
+
+		$query->the_post();
+
+		$html = with_blog(
+			$other_site_id,
+			static function () use ( $attachment_id ) {
+				$post_id = self::factory()->post->create();
+				update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+				return get_the_post_thumbnail( $post_id, 'medium' );
+			}
+		);
+
+		$primed_elsewhere = ! empty( $query->network_media_library_thumbnails_cached );
+		get_the_post_thumbnail( null, 'medium' );
+		$primed_here = ! empty( $query->network_media_library_thumbnails_cached );
+
+		while ( $query->have_posts() ) {
+			$query->the_post();
+		}
+		wp_reset_postdata();
+
+		$this->assertStringContainsString( 'srcset="', $html );
+		$this->assertFalse( $primed_elsewhere, 'A featured image on another site must not load the loop with that site\'s data.' );
+		$this->assertTrue( $primed_here );
+	}
+
+	/**
+	 * Featured images in a Query Loop block are loaded in one batch.
+	 */
+	public function test_query_loop_block_featured_images_load_in_one_batch() {
+		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_query_loop_block' ] );
+	}
+
+	/**
+	 * Featured images in a Latest Posts block are loaded in one batch.
+	 */
+	public function test_latest_posts_block_featured_images_load_in_one_batch() {
+		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_latest_posts_block' ] );
+	}
+
+	/**
 	 * The public helper loads featured images for a list of posts in one batch.
 	 */
 	public function test_prime_post_thumbnail_caches_loads_posts_in_one_batch() {
@@ -795,6 +850,84 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Renders featured images in a custom loop, after a child loop that ends before the first one.
+	 *
+	 * @param int[]    $post_ids Post IDs.
+	 * @param callable $measure  Runs a callback while counting queries.
+	 * @return string Rendered HTML.
+	 */
+	private function render_loop_with_child_loop( array $post_ids, callable $measure ) {
+		$outer = new WP_Query( $this->get_query_args( $post_ids ) );
+		// Keep the child post's ID away from the IDs that create_posts_with_media_thumbnails() picks.
+		$child = new WP_Query( $this->get_query_args( [ self::factory()->post->create( [ 'import_id' => 900000 + count( $post_ids ) ] ) ] ) );
+
+		$html = $measure(
+			static function () use ( $outer, $child ) {
+				$html = '';
+				while ( $outer->have_posts() ) {
+					$outer->the_post();
+
+					if ( 0 === $outer->current_post ) {
+						while ( $child->have_posts() ) {
+							$child->the_post();
+						}
+						$outer->reset_postdata();
+					}
+
+					$html .= get_the_post_thumbnail( null, 'medium' );
+				}
+
+				return $html;
+			}
+		);
+		wp_reset_postdata();
+
+		return $html;
+	}
+
+	/**
+	 * Renders featured images with the Query Loop block.
+	 *
+	 * @param int[]    $post_ids Post IDs.
+	 * @param callable $measure  Runs a callback while counting queries.
+	 * @return string Rendered HTML.
+	 */
+	private function render_query_loop_block( array $post_ids, callable $measure ) {
+		$markup = sprintf(
+			'<!-- wp:query {"queryId":1,"query":{"perPage":10,"postType":"post","order":"asc","orderBy":"date","inherit":false,"taxQuery":{"category":[%d]}}} -->' .
+			'<div class="wp-block-query"><!-- wp:post-template --><!-- wp:post-featured-image {"sizeSlug":"medium"} /--><!-- /wp:post-template --></div>' .
+			'<!-- /wp:query -->',
+			$this->create_category_for_posts( $post_ids )
+		);
+
+		return $measure(
+			static function () use ( $markup ) {
+				return do_blocks( $markup );
+			}
+		);
+	}
+
+	/**
+	 * Renders featured images with the Latest Posts block.
+	 *
+	 * @param int[]    $post_ids Post IDs.
+	 * @param callable $measure  Runs a callback while counting queries.
+	 * @return string Rendered HTML.
+	 */
+	private function render_latest_posts_block( array $post_ids, callable $measure ) {
+		$markup = sprintf(
+			'<!-- wp:latest-posts {"categories":[{"id":%d}],"postsToShow":10,"displayFeaturedImage":true,"featuredImageSizeSlug":"medium"} /-->',
+			$this->create_category_for_posts( $post_ids )
+		);
+
+		return $measure(
+			static function () use ( $markup ) {
+				return do_blocks( $markup );
+			}
+		);
+	}
+
+	/**
 	 * Renders featured images for posts primed with the public helper, outside a loop.
 	 *
 	 * @param int[]    $post_ids Post IDs.
@@ -816,6 +949,22 @@ class Test_Rendering extends Multisite_Test_Case {
 				return $html;
 			}
 		);
+	}
+
+	/**
+	 * Puts posts in a new category.
+	 *
+	 * @param int[] $post_ids Post IDs.
+	 * @return int Category ID.
+	 */
+	private function create_category_for_posts( array $post_ids ) {
+		$category_id = self::factory()->category->create();
+
+		foreach ( $post_ids as $post_id ) {
+			wp_set_post_categories( $post_id, [ $category_id ] );
+		}
+
+		return $category_id;
 	}
 
 	/**
