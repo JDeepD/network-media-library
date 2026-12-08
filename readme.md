@@ -1,6 +1,6 @@
-# Network Media Library
+# Network Media Library Extended
 
-Network Media Library is a plugin for WordPress Multisite which provides a central media library that's shared across all sites on the Multisite network.
+Network Media Library Extended is a fork of [Network Media Library](https://github.com/humanmade/network-media-library) by [Human Made](https://humanmade.com/). It is a plugin for WordPress Multisite which provides a central media library that's shared across all sites on the Multisite network.
 
 ## Description
 
@@ -13,9 +13,10 @@ This small plugin transparently shares media from one central media library site
 
 ## Installation
 
-The plugin is available as a [Composer package](https://packagist.org/packages/humanmade/network-media-library).
+The plugin is a Composer package, `jdeepd/network-media-library-extended`. It isn't on Packagist, so add this repository first:
 
-    composer require humanmade/network-media-library
+    composer config repositories.network-media-library-extended vcs https://github.com/JDeepD/network-media-library-extended
+    composer require jdeepd/network-media-library-extended
 
 If you don't use Composer, install the plugin as you would normally.
 
@@ -151,6 +152,8 @@ There are no screenshots to show as Network Media Library operates transparently
 Good news, this plugin is free for everyone! Since it's released under the MIT, you can use it free of charge on your personal or commercial site.
 
 ## History
+
+Network Media Library Extended is a fork of [Network Media Library](https://github.com/humanmade/network-media-library) by [Human Made](https://humanmade.com/), maintained by Jaydeep Das.
 
 This plugin originally started life as a fork of the [Multisite Global Media plugin](https://github.com/bueltge/multisite-global-media) by Frank Bültge and Dominik Schilling at [Inpsyde](https://inpsyde.com/), but has since diverged entirely and retains little of the original functionality.
 
