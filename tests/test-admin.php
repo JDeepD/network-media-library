@@ -608,11 +608,13 @@ class Test_Admin extends Multisite_Test_Case {
 				// Trashing and untrashing invalidates active/trash month scopes.
 				$this->assertCount( 1, apply_filters( 'pre_months_dropdown_query', false, 'attachment' ) );
 
+				add_filter( 'network-media-library/allow_delete', '__return_true' );
 				switch_to_blog( $this->media_site_id );
 				try {
-					wp_trash_post( $attachment_id );
+					$this->assertNotFalse( wp_trash_post( $attachment_id ) );
 				} finally {
 					restore_current_blog();
+					remove_filter( 'network-media-library/allow_delete', '__return_true' );
 				}
 				$this->assertSame( [], apply_filters( 'pre_months_dropdown_query', false, 'attachment' ) );
 
@@ -655,11 +657,13 @@ class Test_Admin extends Multisite_Test_Case {
 				$this->assertFalse( apply_filters( 'media_library_show_video_playlist', true ) );
 
 				// Deleting the attachment invalidates the cache after the row is removed.
+				add_filter( 'network-media-library/allow_delete', '__return_true' );
 				switch_to_blog( $this->media_site_id );
 				try {
-					wp_delete_attachment( $attachment_id, true );
+					$this->assertNotFalse( wp_delete_attachment( $attachment_id, true ) );
 				} finally {
 					restore_current_blog();
+					remove_filter( 'network-media-library/allow_delete', '__return_true' );
 				}
 				$this->assertSame( [], apply_filters( 'media_library_months_with_files', null ) );
 				$this->assertSame( [], apply_filters( 'pre_get_available_post_mime_types', null, 'attachment' ) );
