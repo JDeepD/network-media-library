@@ -1561,6 +1561,10 @@ class Test_Rendering extends Multisite_Test_Case {
 	 * Featured images in a Latest Posts block are loaded in one batch.
 	 */
 	public function test_latest_posts_block_featured_images_load_in_one_batch() {
+		if ( ! is_wp_version_compatible( '7.1' ) ) {
+			$this->markTestSkipped( 'The Latest Posts block renders through a loop from WordPress 7.1; earlier releases use foreach.' );
+		}
+
 		$this->assert_featured_images_load_in_one_batch( [ $this, 'render_latest_posts_block' ] );
 	}
 
