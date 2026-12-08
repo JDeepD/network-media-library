@@ -18,7 +18,6 @@ use function Network_Media_Library\get_attachment_image;
 use function Network_Media_Library\get_attachment_url;
 use function Network_Media_Library\has_custom_logo;
 use function Network_Media_Library\is_media_site_attachment;
-use function Network_Media_Library\post_thumbnail_renders;
 use function Network_Media_Library\prime_post_thumbnail_caches;
 use function Network_Media_Library\with_blog;
 
@@ -549,13 +548,12 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		$this->assertFalse( ms_is_switched() );
 		$this->assertSame( $this->content_site_id, get_current_blog_id() );
-		$this->assertSame( [], post_thumbnail_renders() );
 		$this->assertSame( get_option( 'home' ), get_home_url( $this->content_site_id ), 'The next lookup reads the content site.' );
 
 		$html = get_the_post_thumbnail( $post_id, 'medium' );
 		$this->assertStringContainsString( esc_url( $this->get_media_image_url( $attachment_id, 'medium' ) ), $html );
 		$this->assertStringContainsString( 'srcset="', $html );
-		$this->assertSame( [], post_thumbnail_renders() );
+		$this->assertSame( $this->get_media_image_url( $attachment_id, 'medium' ), wp_get_attachment_image_src( $attachment_id, 'medium' )[0] );
 	}
 
 	/**
@@ -619,7 +617,79 @@ class Test_Rendering extends Multisite_Test_Case {
 		$this->assertStringContainsString( 'alt="Inner"', $inner_html );
 		$this->assertStringContainsString( esc_url( $this->get_media_image_url( $outer_attachment_id, 'medium' ) ), $outer_html );
 		$this->assertStringContainsString( 'alt="Outer"', $outer_html );
-		$this->assertSame( [], post_thumbnail_renders() );
+	}
+
+	/**
+	 * Returns priorities for a callback on the action that starts a featured image: before and after the plugin's.
+	 *
+	 * @return array[] Priorities.
+	 */
+	public function data_begin_fetch_priorities() {
+		return [
+			'before the plugin' => [ 10 ],
+			'after the plugin'  => [ PHP_INT_MAX ],
+		];
+	}
+
+	/**
+	 * A nested featured image that ends with a caught exception leaves the outer featured image intact.
+	 *
+	 * WordPress leaves the hook whose callback threw on the list of running hooks, so the count of running hooks is
+	 * one higher for the rest of the outer featured image.
+	 *
+	 * @dataProvider data_begin_fetch_priorities
+	 *
+	 * @param int $priority Priority of the callback that starts the nested featured image.
+	 */
+	public function test_caught_exception_in_a_nested_post_thumbnail_leaves_the_outer_one_intact( $priority ) {
+		list( $outer_attachment_id ) = $this->create_media_image();
+		list( $inner_attachment_id ) = $this->create_media_image();
+		$outer_post_id               = self::factory()->post->create();
+		$inner_post_id               = self::factory()->post->create();
+		$caught                      = null;
+		$throw                       = static function ( $image, $attachment_id ) use ( $inner_attachment_id ) {
+			if ( $inner_attachment_id === $attachment_id ) {
+				throw new RuntimeException( 'Inner image src failed.' );
+			}
+
+			return $image;
+		};
+		$nested                      = static function ( $post_id ) use ( $outer_post_id, $inner_post_id, &$caught ) {
+			if ( $outer_post_id !== $post_id || null !== $caught ) {
+				return;
+			}
+
+			try {
+				get_the_post_thumbnail( $inner_post_id, 'medium' );
+				$caught = false;
+			} catch ( RuntimeException $exception ) {
+				$caught = true;
+			}
+		};
+
+		$this->update_media_meta( $outer_attachment_id, '_wp_attachment_image_alt', 'Outer' );
+		update_post_meta( $outer_post_id, '_thumbnail_id', $outer_attachment_id );
+		update_post_meta( $inner_post_id, '_thumbnail_id', $inner_attachment_id );
+
+		add_filter( 'wp_get_attachment_image_src', $throw, 10, 2 );
+		add_action( 'begin_fetch_post_thumbnail_html', $nested, $priority );
+		$outer_html = get_the_post_thumbnail( $outer_post_id, 'medium' );
+		remove_action( 'begin_fetch_post_thumbnail_html', $nested, $priority );
+		remove_filter( 'wp_get_attachment_image_src', $throw, 10 );
+
+		$this->assertTrue( $caught, 'The nested featured image threw.' );
+		$this->assertFalse( ms_is_switched() );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+		$this->assertStringContainsString( 'src="' . esc_url( $this->get_media_image_url( $outer_attachment_id, 'medium' ) ) . '"', $outer_html );
+		$this->assertStringContainsString( 'alt="Outer"', $outer_html );
+		$this->assertStringContainsString( 'srcset="', $outer_html );
+		$this->assertStringContainsString( 'sizes="', $outer_html );
+		$this->assertStringContainsString( 'wp-post-image', $outer_html );
+
+		$image = wp_get_attachment_image_src( $inner_attachment_id, 'medium' );
+		$this->assertIsArray( $image, 'A later lookup of the nested image works.' );
+		$this->assertSame( $this->get_media_image_url( $inner_attachment_id, 'medium' ), $image[0] );
+		$this->assertStringContainsString( 'srcset="', get_the_post_thumbnail( $inner_post_id, 'medium' ) );
 	}
 
 	/**
@@ -668,7 +738,7 @@ class Test_Rendering extends Multisite_Test_Case {
 		$this->assertStringContainsString( 'alt="A canola field"', $html );
 		$this->assertStringContainsString( 'class="custom wp-post-image"', $html );
 		$this->assertStringContainsString( 'srcset="', $html );
-		$this->assertSame( [], post_thumbnail_renders() );
+		$this->assertSame( $medium_url, wp_get_attachment_image_src( $attachment_id, 'medium' )[0] );
 	}
 
 	/**

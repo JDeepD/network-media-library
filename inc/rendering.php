@@ -25,18 +25,6 @@ function should_switch_for_attachment( $attachment_id ): bool {
 }
 
 /**
- * Returns how many hooks are running.
- *
- * The filters and actions that core applies directly in one function call all run at the same depth, and the hooks
- * that their callbacks trigger run deeper. A hook at the same depth after an earlier one belongs to the same call.
- *
- * @return int Number of hooks running.
- */
-function get_hook_depth(): int {
-	return count( $GLOBALS['wp_current_filter'] );
-}
-
-/**
  * Downsizes images from the network media library site on the media site.
  *
  * Returning the media site's result stops core from looking up the attachment URL and metadata on the local site,
@@ -64,7 +52,7 @@ function filter_image_downsize( $downsize, $id, $size ) {
 		return $downsize;
 	}
 
-	if ( advance_post_thumbnail_render( 'downsize', $id, $size ) ) {
+	if ( is_post_thumbnail_fetch( 'image_downsize' ) ) {
 		// The plugin renders this featured image on the media site, so core's local fetch only needs to finish quickly.
 		return [ '', 0, 0, false ];
 	}
@@ -85,8 +73,9 @@ add_filter( 'image_downsize', __NAMESPACE__ . '\filter_image_downsize', PHP_INT_
 /**
  * Stores the media site result of the latest `image_downsize()` call, or takes it back.
  *
- * `wp_get_attachment_image_src()` applies its filter right after `image_downsize()` returns, at the same hook depth,
- * so the filter can reuse the result for the same attachment and size instead of downsizing a second time.
+ * `wp_get_attachment_image_src()` applies its filter right after `image_downsize()` returns, so the filter can reuse
+ * the result for the same attachment and size instead of downsizing a second time. The next media site downsize
+ * replaces the stored result, and a filter that finds no match downsizes on the media site itself.
  *
  * @param string       $action        Either `store` or `take`.
  * @param int          $attachment_id Attachment ID.
@@ -97,7 +86,7 @@ add_filter( 'image_downsize', __NAMESPACE__ . '\filter_image_downsize', PHP_INT_
 function downsized_image( string $action, $attachment_id, $size, $image = false ) {
 	static $stored = null;
 
-	$key = [ get_current_blog_id(), (int) $attachment_id, $size, get_hook_depth() ];
+	$key = [ get_current_blog_id(), (int) $attachment_id, $size ];
 
 	if ( 'store' === $action ) {
 		$stored = [
@@ -133,7 +122,7 @@ function filter_wp_get_attachment_image_src( $image, $attachment_id, $size, $ico
 		return $image;
 	}
 
-	if ( advance_post_thumbnail_render( 'src', $attachment_id, $size ) ) {
+	if ( is_post_thumbnail_fetch( 'wp_get_attachment_image_src' ) ) {
 		// Core's local fetch of the featured image renders nothing; the plugin renders it on the media site.
 		return false;
 	}
@@ -156,50 +145,66 @@ function filter_wp_get_attachment_image_src( $image, $attachment_id, $size, $ico
 add_filter( 'wp_get_attachment_image_src', __NAMESPACE__ . '\filter_wp_get_attachment_image_src', 999, 4 );
 
 /**
- * Starts rendering a featured image from the network media library site.
+ * Returns whether the running filter was applied by core's featured image fetch in `get_the_post_thumbnail()`.
  *
- * Core reads the post and its `_thumbnail_id`, fires `begin_fetch_post_thumbnail_html`, and fetches the image with
- * `wp_get_attachment_image()` on the current site before it fires `end_fetch_post_thumbnail_html`. For an image on the
- * media site, the plugin lets that fetch skip its lookups and renders the image on the media site from the
- * `wp_get_attachment_image` filter, inside a callback that restores the site even when a callback throws. Everything
- * else, including the post lookups and the callbacks on both actions, runs on the current site.
+ * `get_the_post_thumbnail()` calls `wp_get_attachment_image()`, which calls `wp_get_attachment_image_src()`, which
+ * calls `image_downsize()`. This reads the PHP call stack to check that the given function applied the running filter
+ * and was called along that chain. The call stack belongs to the call: a featured image started from a callback has
+ * frames of its own, and one that ended with an exception leaves nothing behind. The list of running hooks can't tell
+ * these apart, because WordPress leaves a hook on it when a callback throws.
  *
- * Before the first featured image of a running loop renders, the featured images of the loops running on the site
- * load in one batch.
- *
- * @param int          $post_id      The post ID.
- * @param int          $thumbnail_id The post thumbnail ID.
- * @param string|int[] $size         Requested image size.
+ * @param string $applier The function that applied the running filter: `image_downsize`,
+ *                        `wp_get_attachment_image_src`, `wp_get_attachment_image` or `get_the_post_thumbnail`.
+ * @return bool Whether the function was called by core's featured image fetch.
  */
-function begin_post_thumbnail( $post_id, $thumbnail_id, $size ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the action callback signature.
-	if ( ! should_switch_for_attachment( $thumbnail_id ) ) {
-		return;
+function is_post_thumbnail_fetch( string $applier ): bool {
+	$calls = [ 'image_downsize', 'wp_get_attachment_image_src', 'wp_get_attachment_image', 'get_the_post_thumbnail' ];
+	$calls = array_slice( $calls, (int) array_search( $applier, $calls, true ) );
+
+	// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace -- Identifies core's call, see above.
+	$frames = debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS, 12 );
+
+	foreach ( $frames as $index => $frame ) {
+		if ( 'apply_filters' !== $frame['function'] || isset( $frame['class'] ) ) {
+			continue;
+		}
+
+		// Each frame after the one that applied the filter is the function that called the frame before it.
+		foreach ( $calls as $offset => $call ) {
+			$caller = $frames[ $index + 1 + $offset ] ?? null;
+
+			if ( ! $caller || $call !== $caller['function'] || isset( $caller['class'] ) ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
-	prime_query_thumbnail_caches( get_running_loops() );
-
-	$renders = post_thumbnail_renders();
-	$depth   = get_hook_depth();
-
-	// A render at this depth belongs to a fetch that ended with an exception.
-	while ( $renders && end( $renders )['depth'] >= $depth ) {
-		array_pop( $renders );
-	}
-
-	$renders[] = [
-		'id'    => (int) $thumbnail_id,
-		'size'  => $size,
-		'site'  => get_current_blog_id(),
-		'depth' => $depth,
-		'step'  => 'downsize',
-	];
-
-	post_thumbnail_renders( $renders );
+	return false;
 }
-add_action( 'begin_fetch_post_thumbnail_html', __NAMESPACE__ . '\begin_post_thumbnail', PHP_INT_MAX, 3 );
+
+/**
+ * Loads the featured images of the loops running on the current site before a featured image from the media site renders.
+ *
+ * @param int $post_id      The post ID.
+ * @param int $thumbnail_id The post thumbnail ID.
+ */
+function prime_running_loop_thumbnails( $post_id, $thumbnail_id ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the action callback signature.
+	if ( should_switch_for_attachment( $thumbnail_id ) ) {
+		prime_query_thumbnail_caches( get_running_loops() );
+	}
+}
+add_action( 'begin_fetch_post_thumbnail_html', __NAMESPACE__ . '\prime_running_loop_thumbnails', PHP_INT_MAX, 2 );
 
 /**
  * Renders a featured image from the network media library site in place of core's local fetch.
+ *
+ * Core reads the post and its `_thumbnail_id`, fires `begin_fetch_post_thumbnail_html`, and fetches the image with
+ * `wp_get_attachment_image()` on the current site before it fires `end_fetch_post_thumbnail_html`. For an image on the
+ * media site, `image_downsize` and `wp_get_attachment_image_src` let that fetch skip its lookups, and this filter
+ * renders the image on the media site, between the two actions, so filters added for the fetch apply. Everything
+ * else, including the post lookups and the callbacks on both actions, runs on the current site.
  *
  * This runs last, so other callbacks see the empty result of core's local fetch first and then run again with the
  * real image inside the media site render.
@@ -211,29 +216,14 @@ add_action( 'begin_fetch_post_thumbnail_html', __NAMESPACE__ . '\begin_post_thum
  * @param string|array $attr          Attributes for the image markup.
  * @return string HTML img element or empty string on failure.
  */
-function filter_wp_get_attachment_image( $html, $attachment_id, $size, $icon, $attr ) {
-	if ( ! advance_post_thumbnail_render( 'render', $attachment_id, $size ) ) {
+function filter_wp_get_attachment_image( $html, $attachment_id, $size, $icon, $attr ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the filter callback signature.
+	if ( '' !== $html || ! should_switch_for_attachment( $attachment_id ) || ! is_post_thumbnail_fetch( 'wp_get_attachment_image' ) ) {
 		return $html;
 	}
 
-	return render_media_site_image( (int) $attachment_id, $size, (bool) $icon, $attr );
+	return render_post_thumbnail( (int) $attachment_id, $size, $attr );
 }
 add_filter( 'wp_get_attachment_image', __NAMESPACE__ . '\filter_wp_get_attachment_image', PHP_INT_MAX, 5 );
-
-/**
- * Notes the end of core's featured image fetch.
- *
- * A render that is still waiting for the `wp_get_attachment_image` filter, which WordPress 5.5 doesn't have, renders
- * from `post_thumbnail_html` instead. Any other render at this depth can't finish and is dropped.
- *
- * @param int          $post_id      The post ID.
- * @param int          $thumbnail_id The post thumbnail ID.
- * @param string|int[] $size         Requested image size.
- */
-function end_post_thumbnail( $post_id, $thumbnail_id, $size ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the action callback signature.
-	advance_post_thumbnail_render( 'end', $thumbnail_id, $size );
-}
-add_action( 'end_fetch_post_thumbnail_html', __NAMESPACE__ . '\end_post_thumbnail', PHP_INT_MIN, 3 );
 
 /**
  * Renders a featured image from the network media library site when WordPress has no `wp_get_attachment_image` filter.
@@ -250,14 +240,16 @@ add_action( 'end_fetch_post_thumbnail_html', __NAMESPACE__ . '\end_post_thumbnai
  * @return string The post thumbnail HTML.
  */
 function filter_post_thumbnail_html( $html, $post_id, $post_thumbnail_id, $size, $attr ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed -- Preserve the filter callback signature.
-	if ( ! advance_post_thumbnail_render( 'html', $post_thumbnail_id, $size ) ) {
+	$rendered = is_wp_version_compatible( '5.6' ) && false !== has_filter( 'wp_get_attachment_image', __NAMESPACE__ . '\filter_wp_get_attachment_image' );
+
+	if ( '' !== $html || $rendered || ! should_switch_for_attachment( $post_thumbnail_id ) || ! is_post_thumbnail_fetch( 'get_the_post_thumbnail' ) ) {
 		return $html;
 	}
 
 	add_filter( 'wp_get_attachment_image_attributes', '_wp_post_thumbnail_class_filter' );
 
 	try {
-		return render_media_site_image( (int) $post_thumbnail_id, $size, false, $attr );
+		return render_post_thumbnail( (int) $post_thumbnail_id, $size, $attr );
 	} finally {
 		remove_filter( 'wp_get_attachment_image_attributes', '_wp_post_thumbnail_class_filter' );
 	}
@@ -265,96 +257,22 @@ function filter_post_thumbnail_html( $html, $post_id, $post_thumbnail_id, $size,
 add_filter( 'post_thumbnail_html', __NAMESPACE__ . '\filter_post_thumbnail_html', PHP_INT_MIN, 5 );
 
 /**
- * Renders an attachment image on the network media library site.
+ * Renders a featured image on the network media library site.
  *
  * Callbacks inside `wp_get_attachment_image()` run on the media site. One that needs data from the site the image is
  * shown on, such as another post's featured image, has to switch back to it.
  *
  * @param int          $attachment_id Image attachment ID.
  * @param string|int[] $size          Image size.
- * @param bool         $icon          Whether the image should be treated as an icon.
  * @param string|array $attr          Attributes for the image markup.
  * @return string HTML img element or empty string on failure.
  */
-function render_media_site_image( int $attachment_id, $size, bool $icon, $attr ) {
+function render_post_thumbnail( int $attachment_id, $size, $attr ): string {
 	return with_media_site(
-		static function () use ( $attachment_id, $size, $icon, $attr ) {
-			return wp_get_attachment_image( $attachment_id, $size, $icon, $attr );
+		static function () use ( $attachment_id, $size, $attr ) {
+			return wp_get_attachment_image( $attachment_id, $size, false, $attr );
 		}
 	);
-}
-
-/**
- * Returns the featured image renders in progress, or replaces them.
- *
- * Each render holds the attachment ID, size, site and hook depth of the core fetch it belongs to, and the next step of
- * that fetch: `downsize`, `src`, `render`, and `html` in WordPress 5.5. A render deeper than the running hook belongs
- * to a fetch that has ended, normally or with an exception, so it's dropped.
- *
- * @param array[]|null $renders Renders to store, or null to read them.
- * @return array[] Renders in progress, innermost last.
- */
-function post_thumbnail_renders( $renders = null ): array {
-	static $stack = [];
-
-	if ( null !== $renders ) {
-		$stack = $renders;
-	}
-
-	$depth = get_hook_depth();
-
-	while ( $stack && end( $stack )['depth'] > $depth ) {
-		array_pop( $stack );
-	}
-
-	return $stack;
-}
-
-/**
- * Moves the innermost featured image render past a step of core's fetch, if the running hook is that step.
- *
- * Steps of one fetch run at the depth of its render, while hooks of a fetch nested in a callback run deeper and leave
- * it alone. A step at the same depth that doesn't match means core took another path, so the render is dropped.
- *
- * @param string       $step          The running step: `downsize`, `src`, `render`, `end` or `html`.
- * @param int          $attachment_id Attachment ID the step is for.
- * @param string|int[] $size          Image size the step is for.
- * @return bool Whether the step belongs to the render.
- */
-function advance_post_thumbnail_render( string $step, $attachment_id, $size ): bool {
-	$renders = post_thumbnail_renders();
-	$render  = end( $renders );
-
-	if ( ! $render || get_hook_depth() !== $render['depth'] ) {
-		return false;
-	}
-
-	// The step each step expects, and the step that follows it.
-	$steps = [
-		'downsize' => [ 'downsize', 'src' ],
-		'src'      => [ 'src', 'render' ],
-		'render'   => [ 'render', '' ],
-		'end'      => [ 'render', 'html' ],
-		'html'     => [ 'html', '' ],
-	];
-
-	list( $expected, $next ) = $steps[ $step ];
-
-	$matches = ( $expected === $render['step']
-		&& (int) $attachment_id === $render['id']
-		&& $size === $render['size']
-		&& get_current_blog_id() === $render['site'] );
-
-	array_pop( $renders );
-
-	if ( $matches && $next ) {
-		$render['step'] = $next;
-		$renders[]      = $render;
-	}
-
-	post_thumbnail_renders( $renders );
-
-	return $matches;
 }
 
 /**
