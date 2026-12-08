@@ -65,7 +65,7 @@ class Test_Rendering extends Multisite_Test_Case {
 		add_filter( 'post_gallery', $callback, 10 );
 		$caught = null;
 		try {
-			filter_post_gallery( '', [], 1 );
+			filter_post_gallery( '', [ 'include' => '123' ], 1 );
 		} catch ( RuntimeException $exception ) {
 			$caught = $exception;
 		} finally {
@@ -104,6 +104,109 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		$this->assertStringContainsString( 'src="' . esc_url( $local_url ) . '"', $gallery );
 		$this->assertSame( 0, $switches->get_call_count() );
+	}
+
+	/**
+	 * Galleries with custom output from an earlier filter keep that output.
+	 */
+	public function test_post_gallery_keeps_earlier_output() {
+		$gallery_filter = static function () {
+			return '<p>Custom gallery</p>';
+		};
+		add_filter(
+			'post_gallery',
+			function ( $output ) use ( $gallery_filter ) {
+				return get_current_blog_id() === $this->content_site_id ? $gallery_filter() : $output;
+			},
+			-1
+		);
+
+		$this->assertSame( '<p>Custom gallery</p>', gallery_shortcode( [ 'include' => '123' ] ) );
+	}
+
+	/**
+	 * A gallery with no IDs queries the local post's children.
+	 */
+	public function test_post_gallery_with_no_ids_uses_local_parent() {
+		$parent_id = self::factory()->post->create( [ 'import_id' => 5000 ] );
+		$local_id  = self::factory()->attachment->create(
+			[
+				'post_parent'    => $parent_id,
+				'post_mime_type' => 'image/jpeg',
+				'file'           => 'local-gallery.jpg',
+			]
+		);
+		with_blog(
+			$this->media_site_id,
+			static function () use ( $parent_id ) {
+				self::factory()->post->create( [ 'import_id' => $parent_id ] );
+				self::factory()->attachment->create(
+					[
+						'post_parent'    => $parent_id,
+						'post_mime_type' => 'image/jpeg',
+						'file'           => 'wrong-gallery.jpg',
+					]
+				);
+			}
+		);
+		add_filter(
+			'network-media-library/is_media_site_attachment',
+			static function ( $shared, $id ) use ( $local_id ) {
+				return $local_id !== $id && $shared;
+			},
+			10,
+			2
+		);
+
+		$html = gallery_shortcode( [
+			'id'   => $parent_id,
+			'link' => 'none',
+		] );
+
+		$this->assertStringContainsString( 'local-gallery.jpg', $html );
+		$this->assertStringNotContainsString( 'wrong-gallery.jpg', $html );
+	}
+
+	/**
+	 * An empty shared gallery cannot render an unrelated content-site image.
+	 */
+	public function test_empty_shared_gallery_does_not_fall_back_to_local_ids() {
+		$id = self::factory()->attachment->create(
+			[
+				'import_id'      => 5000,
+				'post_mime_type' => 'image/jpeg',
+				'file'           => 'local-gallery.jpg',
+			]
+		);
+
+		$this->assertSame( '', trim( gallery_shortcode( [
+			'ids'  => (string) $id,
+			'link' => 'none',
+		] ) ) );
+	}
+
+	/**
+	 * Core renders galleries directly when the caller is already on the media site.
+	 */
+	public function test_post_gallery_on_media_site_does_not_switch() {
+		list( $id, $url ) = $this->create_media_image();
+		$this->on_media_site_request(
+			function () use ( $id, $url ) {
+				$switches = new \MockAction();
+				add_action( 'switch_blog', [ $switches, 'action' ] );
+				try {
+					$html = gallery_shortcode( [
+						'ids'  => (string) $id,
+						'link' => 'none',
+						'size' => 'full',
+					] );
+					$this->assertStringContainsString( $url, $html );
+					$this->assertSame( 0, $switches->get_call_count() );
+				} finally {
+					remove_action( 'switch_blog', [ $switches, 'action' ] );
+				}
+			}
+		);
 	}
 
 	/**

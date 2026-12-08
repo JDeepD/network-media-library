@@ -44,7 +44,8 @@ These work without changes: `wp_get_attachment_image_src()`, `wp_get_attachment_
 * Shared content images get their width and height before core calculates loading attributes. The plugin then generates `srcset` and `sizes` on the media site. This also covers excerpts, widgets, REST `content.rendered`, block templates, and template parts that call `wp_filter_content_tags()`.
 * Sites with legacy local uploads must configure `network-media-library/is_media_site_attachment` to return `false` for those IDs. This keeps a local `wp-image-N` class pointing to the local image when the media site has an attachment with the same ID.
 * The content width and height decision filter runs on the content site. For a shared image, the srcset decision filter can run on both sites. The media-site decision governs the generated srcset, and the media-site metadata lookup uses WordPress's object cache.
-* A gallery renders from the media site unless every attachment it lists is marked as local. Each gallery uses a single site.
+* A gallery shortcode with explicit attachment IDs renders from the media site unless every listed ID is marked as local. Without explicit IDs it uses the local post's attachments.
+* A shared gallery shortcode can leave gaps in WordPress's generated gallery instance numbers because it calls the core shortcode renderer a second time.
 * The Gallery block's dynamic **Use attached images** mode relies on the local post's attachment parents, so it cannot display shared files as attachments of a content-site post.
 
 ## Rendering performance

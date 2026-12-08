@@ -494,24 +494,25 @@ add_filter( 'render_block_core/image', __NAMESPACE__ . '\filter_image_block_ligh
  * @return string The gallery output.
  */
 function filter_post_gallery( string $output, $attr, int $instance ): string { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Preserve the filter callback signature.
-	if ( is_array( $attr ) && ! empty( $attr['include'] ) ) {
-		$attachment_ids = array_filter( wp_parse_id_list( $attr['include'] ), __NAMESPACE__ . '\is_media_site_attachment' );
-
-		if ( ! $attachment_ids ) {
-			return $output;
-		}
+	if ( ! empty( $output ) || get_current_blog_id() === get_site_id() || empty( $attr['include'] ) ) {
+		return $output;
 	}
 
-	remove_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0 );
+	$attachment_ids = array_filter( wp_parse_id_list( $attr['include'] ), __NAMESPACE__ . '\is_media_site_attachment' );
+	if ( ! $attachment_ids ) {
+		return $output;
+	}
 
-	try {
-		return with_media_site(
-			static function () use ( $attr ) {
-				return gallery_shortcode( $attr );
-			}
-		);
-	} finally {
-		add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
+	$gallery = with_media_site(
+		static function () use ( $attr ) {
+			return gallery_shortcode( $attr );
+		}
+	);
+
+	// Core treats an empty string as a request to render the gallery itself.
+	return '' === $gallery ? ' ' : $gallery;
+}
+add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
 	}
 }
 add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
