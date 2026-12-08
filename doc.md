@@ -75,7 +75,7 @@ The media modal's month filter is cached on the media site and refreshed when an
 
 ## Compatibility
 
-The plugin works with built-in WordPress media features: uploading, cropping, inserting media into posts, the site icon and logo, background and header images, featured images, galleries, the audio and image widgets, and media management. It supports the block editor, the classic editor, the REST API and the standard media AJAX endpoints.
+The plugin works with built-in WordPress media features: uploading, cropping, inserting media into posts, the site icon and logo, background and header images, featured images, galleries, the audio and image widgets, and media management. It supports the block editor, the classic editor, the REST API and the standard media AJAX endpoints. XML-RPC isn't supported: media calls over XML-RPC run on the site that receives them, so keep XML-RPC disabled (for example `add_filter( 'xmlrpc_enabled', '__return_false' );`).
 
 Explicitly supported plugins:
 

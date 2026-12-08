@@ -54,7 +54,6 @@ require_once __DIR__ . '/inc/rendering.php';
 require_once __DIR__ . '/inc/template.php';
 require_once __DIR__ . '/inc/capabilities.php';
 require_once __DIR__ . '/inc/rest.php';
-require_once __DIR__ . '/inc/xmlrpc.php';
 require_once __DIR__ . '/inc/compat/acf.php';
 require_once __DIR__ . '/inc/compat/classic-editor.php';
 require_once __DIR__ . '/inc/compat/multilingualpress.php';
