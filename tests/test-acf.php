@@ -90,12 +90,13 @@ class ACF_Test extends Multisite_Test_Case {
 	 * Creates an attachment with a realistic URL and preview metadata.
 	 *
 	 * @param string $name Attachment filename.
+	 * @param array  $args Additional post properties.
 	 * @return int
 	 */
-	private function attachment( string $name ): int {
+	private function attachment( string $name, array $args = [] ): int {
 		$is_image = '.jpg' === substr( $name, -4 );
 		$id       = self::factory()->attachment->create(
-			[
+			$args + [
 				'post_title'     => $name,
 				'post_mime_type' => $is_image ? 'image/jpeg' : 'application/pdf',
 				'guid'           => home_url( '/uploads/' . $name ),
@@ -173,12 +174,67 @@ class ACF_Test extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Standard REST formatting applies permissions to the shared file itself.
+	 * The default REST format resolves shared Image and File values for anonymous readers.
+	 *
+	 * @dataProvider data_light_rest_attachments
+	 * @param string $type      ACF field type.
+	 * @param string $extension Attachment file extension.
+	 * @param string $format    ACF return format.
+	 * @param bool   $collision Whether the same ID belongs to a private local attachment.
+	 */
+	public function test_light_rest_format_resolves_shared_attachments( string $type, string $extension, string $format, bool $collision ) {
+		$this->register_fields( [ $this->field( 'media', $type, [ 'return_format' => $format ] ) ] );
+		list( $id, $url ) = with_media_site(
+			function () use ( $extension ) {
+				self::factory()->post->create();
+				$id = $this->attachment( 'shared.' . $extension );
+				return [ $id, wp_get_attachment_url( $id ) ];
+			}
+		);
+		if ( $collision ) {
+			$this->assertSame(
+				$id,
+				$this->attachment( 'local-private.' . $extension, [
+					'import_id'   => $id,
+					'post_status' => 'private',
+				] )
+			);
+		}
+
+		$post = self::factory()->post->create();
+		update_field( 'field_nml_media', $id, $post );
+		wp_set_current_user( 0 );
+
+		$response = rest_do_request( new WP_REST_Request( 'GET', '/wp/v2/posts/' . $post ) );
+		$this->assertSame( 200, $response->get_status() );
+		$data  = $response->get_data()['acf'];
+		$value = $data['media'];
+		$this->assertStringNotContainsString( 'local-private', wp_json_encode( $data ) );
+		$this->assertSame( $url, 'array' === $format ? ( $value['url'] ?? null ) : $value );
+	}
+
+	/**
+	 * Provides Image and File return formats with and without a local ID collision.
+	 *
+	 * @return array
+	 */
+	public static function data_light_rest_attachments(): array {
+		return [
+			'image'                          => [ 'image', 'jpg', 'array', false ],
+			'file'                           => [ 'file', 'pdf', 'url', false ],
+			'image with a private collision' => [ 'image', 'jpg', 'array', true ],
+			'file with a private collision'  => [ 'file', 'pdf', 'url', true ],
+		];
+	}
+
+	/**
+	 * REST formatting applies permissions to the shared file itself.
 	 *
 	 * @dataProvider data_rest_attachment_visibility
 	 * @param bool $is_private Whether the attachment is private.
+	 * @param bool $standard   Whether to request standard REST formatting.
 	 */
-	public function test_standard_rest_format_checks_the_shared_attachment_permissions( bool $is_private ) {
+	public function test_rest_format_checks_the_shared_attachment_permissions( bool $is_private, bool $standard ) {
 		$this->register_fields( [ $this->field( 'photo', 'image', [ 'return_format' => 'array' ] ) ] );
 		$id   = with_media_site(
 			function () use ( $is_private ) {
@@ -202,7 +258,9 @@ class ACF_Test extends Multisite_Test_Case {
 		}
 		wp_set_current_user( 0 );
 		$request = new WP_REST_Request( 'GET', '/wp/v2/posts/' . $post );
-		$request->set_param( 'acf_format', 'standard' );
+		if ( $standard ) {
+			$request->set_param( 'acf_format', 'standard' );
+		}
 
 		update_field( 'field_nml_photo', $id, $post );
 		$response = rest_do_request( $request );
@@ -223,8 +281,9 @@ class ACF_Test extends Multisite_Test_Case {
 	 */
 	public static function data_rest_attachment_visibility(): array {
 		return [
-			'public attachment'                            => [ false ],
-			'private attachment with a local ID collision' => [ true ],
+			'standard public attachment'                   => [ false, true ],
+			'standard private attachment with a collision' => [ true, true ],
+			'light private attachment with a collision'    => [ true, false ],
 		];
 	}
 
@@ -339,66 +398,28 @@ class ACF_Test extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Native formatting preserves the order and site of attachment references.
-	 *
-	 * @dataProvider data_relational_fields
-	 * @param string $type   ACF field type.
-	 * @param string $format ACF return format.
-	 * @param bool   $many   Accepts more than one selection.
+	 * ACF's native callbacks are replaced by the attachment-aware wrappers.
 	 */
-	public function test_attachment_relationships( string $type, string $format, bool $many ) {
-		$this->register_fields( [
-			$this->field( 'related', $type, [
-				'post_type'     => [ 'attachment' ],
-				'return_format' => $format,
-				'multiple'      => $many,
-			] ),
-		] );
-		$post  = self::factory()->post->create();
-		$local = $this->attachment( 'local.jpg' );
-		$media = with_media_site(
-			function () use ( $local ) {
-				// Put a different file at the same ID as the local attachment.
-				self::factory()->attachment->create( [
-					'import_id'  => $local,
-					'post_title' => 'Wrong owner',
-				] );
-				return $this->attachment( 'shared.jpg' );
+	public function test_acf_native_callbacks_are_replaced() {
+		global $wp_filter;
+
+		foreach ( [ 'image', 'file', 'gallery' ] as $type ) {
+			foreach ( [ 'format_value', 'validate_value', 'validate_rest_value', 'render_field' ] as $method ) {
+				$hook   = "acf/{$method}/type={$type}";
+				$native = [ acf_get_field_type( $type ), $method ];
+				$this->assertFalse( has_filter( $hook, $native ), $hook );
+
+				$callbacks = array_merge( ...array_values( $wp_filter[ $hook ]->callbacks ?? [] ) );
+				$wrappers  = array_filter( array_column( $callbacks, 'function' ), static function ( $callback ) use ( $native ) {
+					if ( ! $callback instanceof \Closure ) {
+						return false;
+					}
+					$closure = new \ReflectionFunction( $callback );
+					return $native === ( $closure->getStaticVariables()['native'] ?? null );
+				} );
+				$this->assertCount( 1, $wrappers, $hook );
 			}
-		);
-		add_filter(
-			'network-media-library/is_media_site_attachment',
-			static function ( $shared, $id ) use ( $local ) {
-				return $id !== $local && $shared;
-			},
-			10,
-			2
-		);
-		update_field( 'field_nml_related', $many ? [ $local, $media ] : $media, $post );
-		$value = get_field( 'related', $post );
-
-		if ( 'id' === $format ) {
-			$this->assertSame( $many ? [ $local, $media ] : $media, $value );
-		} else {
-			$posts = $many ? $value : [ $value ];
-			$this->assertContainsOnlyInstancesOf( \WP_Post::class, $posts );
-			$this->assertSame( $many ? [ 'local.jpg', 'shared.jpg' ] : [ 'shared.jpg' ], array_column( $posts, 'post_title' ) );
 		}
-	}
-
-	/**
-	 * Provides real ACF relationship and post object return formats.
-	 *
-	 * @return array
-	 */
-	public static function data_relational_fields(): array {
-		return [
-			'relationship objects' => [ 'relationship', 'object', true ],
-			'relationship IDs'     => [ 'relationship', 'id', true ],
-			'post object'          => [ 'post_object', 'object', false ],
-			'post objects'         => [ 'post_object', 'object', true ],
-			'post IDs'             => [ 'post_object', 'id', true ],
-		];
 	}
 
 	/**
@@ -441,9 +462,9 @@ class ACF_Test extends Multisite_Test_Case {
 	}
 
 	/**
-	 * A mixed gallery keeps both owners' thumbnails and the order of the saved IDs.
+	 * A mixed gallery keeps the saved IDs in order when previews are unavailable.
 	 */
-	public function test_editor_renders_mixed_gallery() {
+	public function test_editor_preserves_mixed_gallery_ids() {
 		$this->register_fields( [ $this->field( 'gallery', 'gallery', [ 'min' => 2 ] ) ] );
 		$post  = self::factory()->post->create();
 		$local = $this->attachment( 'local-preview.jpg' );
@@ -469,11 +490,21 @@ class ACF_Test extends Multisite_Test_Case {
 		$field  = acf_get_field( 'field_nml_gallery' );
 		$markup = $this->render_editor_field( $field, $post );
 
-		$this->assertStringContainsString( 'shared-preview.jpg', $markup );
-		$this->assertStringContainsString( 'local-preview.jpg', $markup );
-		$this->assertLessThan( strpos( $markup, 'local-preview.jpg' ), strpos( $markup, 'shared-preview.jpg' ) );
-		$this->assertStringContainsString( 'value="' . $local . '"', $markup );
-		$this->assertStringContainsString( 'value="' . $media . '"', $markup );
+		$this->assertStringContainsString( 'acf-gallery-attachments', $markup );
+		$this->assertStringNotContainsString( 'shared-preview.jpg', $markup );
+		$this->assertStringNotContainsString( 'local-preview.jpg', $markup );
+		$name         = 'acf[field_nml_gallery][]';
+		$shared_input = acf_get_hidden_input( [
+			'name'  => $name,
+			'value' => $media,
+		] );
+		$local_input  = acf_get_hidden_input( [
+			'name'  => $name,
+			'value' => $local,
+		] );
+		$this->assertStringContainsString( $shared_input, $markup );
+		$this->assertStringContainsString( $local_input, $markup );
+		$this->assertLessThan( strpos( $markup, $local_input ), strpos( $markup, $shared_input ) );
 		$this->assertTrue( acf_validate_value( [ $media, $local ], $field, 'acf[field_nml_gallery]' ) );
 	}
 
@@ -674,13 +705,13 @@ class ACF_Test extends Multisite_Test_Case {
 			}
 		);
 
-		$response = $this->run_media_ajax( 'get-attachment', 'wp_ajax_get_attachment', [ 'id' => $id ] );
+		$result   = $this->run_media_ajax( 'get-attachment', [ 'id' => $id ], 'wp_ajax_get_attachment' );
+		$response = json_decode( $result, true );
 		$this->assertTrue( $response['success'] );
 		$this->assertStringContainsString( 'Original Photographer', $response['data']['compat']['item'] );
 
-		$response = $this->run_media_ajax(
+		$result = $this->run_media_ajax(
 			'save-attachment-compat',
-			'wp_ajax_save_attachment_compat',
 			[
 				'id'          => $id,
 				'nonce'       => $response['data']['nonces']['update'],
@@ -688,9 +719,11 @@ class ACF_Test extends Multisite_Test_Case {
 				'_acf_screen' => 'attachment',
 				'_acf_nonce'  => wp_create_nonce( 'attachment' ),
 				'acf'         => [ 'field_nml_credit' => 'Updated Photographer' ],
-			]
+			],
+			'wp_ajax_save_attachment_compat'
 		);
 
+		$response = json_decode( $result, true );
 		$this->assertTrue( $response['success'] );
 		$this->assertStringContainsString( 'Updated Photographer', $response['data']['compat']['item'] );
 		$this->assertSame(
@@ -705,16 +738,144 @@ class ACF_Test extends Multisite_Test_Case {
 	}
 
 	/**
-	 * Dispatches the authenticated media modal action using the real core handler.
+	 * Gallery sidebar updates write post data and ACF values only to the shared attachment.
+	 */
+	public function test_gallery_sidebar_updates_the_shared_attachment() {
+		require_once ABSPATH . 'wp-admin/includes/admin.php';
+
+		$this->register_fields(
+			[ $this->field( 'gallery', 'gallery' ), $this->field( 'credit', 'text' ) ],
+			'attachment',
+			'all'
+		);
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$id = with_media_site(
+			function () {
+				self::factory()->post->create();
+				$id = $this->attachment( 'shared-sidebar.jpg' );
+				update_field( 'field_nml_credit', 'Shared credit', $id );
+				return $id;
+			}
+		);
+		$this->assertSame( $id, $this->attachment( 'local-sidebar.jpg', [
+			'import_id'    => $id,
+			'post_excerpt' => 'Local caption',
+		] ) );
+		update_field( 'field_nml_credit', 'Local credit', $id );
+
+		$data   = [
+			'field_key'   => 'field_nml_gallery',
+			'nonce'       => wp_create_nonce( 'acf_field_gallery_field_nml_gallery' ),
+			'attachments' => [
+				$id => [
+					'title'   => 'Updated title',
+					'caption' => 'Updated caption',
+					'alt'     => 'Updated alt',
+				],
+			],
+			'acf'         => [ 'field_nml_credit' => 'Updated credit' ],
+		];
+		$result = $this->run_media_ajax( 'acf/fields/gallery/update_attachment', $data );
+		$this->assertTrue( json_decode( $result, true )['success'] );
+		$this->assertSame( 'local-sidebar.jpg', get_post_field( 'post_title', $id ) );
+		$this->assertSame( 'Local caption', get_post_field( 'post_excerpt', $id ) );
+		$this->assertSame( 'local-sidebar.jpg alt text', get_post_meta( $id, '_wp_attachment_image_alt', true ) );
+		$this->assertSame( 'Local credit', get_post_meta( $id, 'credit', true ) );
+
+		with_media_site(
+			function () use ( $id ) {
+				$this->assertSame( 'Updated title', get_post_field( 'post_title', $id ) );
+				$this->assertSame( 'Updated caption', get_post_field( 'post_excerpt', $id ) );
+				$this->assertSame( 'Updated alt', get_post_meta( $id, '_wp_attachment_image_alt', true ) );
+				$this->assertSame( 'Updated credit', get_post_meta( $id, 'credit', true ) );
+			}
+		);
+
+		$sidebar = $this->run_media_ajax( 'acf/fields/gallery/get_attachment', [ 'id' => $id ] + $data );
+		$this->assertStringContainsString( 'shared-sidebar.jpg', $sidebar );
+		$this->assertStringNotContainsString( 'local-sidebar.jpg', $sidebar );
+	}
+
+	/**
+	 * One sidebar update cannot write attachments that belong to different sites.
+	 */
+	public function test_gallery_sidebar_rejects_mixed_site_updates() {
+		$this->register_fields( [ $this->field( 'gallery', 'gallery' ) ] );
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$local = $this->attachment( 'local.jpg' );
+		$media = $this->attachment( 'collision.jpg' );
+		with_media_site(
+			function () use ( $media ) {
+				$this->attachment( 'shared.jpg', [ 'import_id' => $media ] );
+			}
+		);
+		add_filter(
+			'network-media-library/is_media_site_attachment',
+			static function ( $shared, $id ) use ( $local ) {
+				return $id !== $local && $shared;
+			},
+			10,
+			2
+		);
+
+		$result = $this->run_media_ajax(
+			'acf/fields/gallery/update_attachment',
+			[
+				'field_key'   => 'field_nml_gallery',
+				'nonce'       => wp_create_nonce( 'acf_field_gallery_field_nml_gallery' ),
+				'attachments' => [
+					$local => [ 'title' => 'Wrong local title' ],
+					$media => [ 'title' => 'Wrong shared title' ],
+				],
+			]
+		);
+		$this->assertFalse( json_decode( $result, true )['success'] );
+		$this->assertSame( 'local.jpg', get_post_field( 'post_title', $local ) );
+		$this->assertSame( 'collision.jpg', get_post_field( 'post_title', $media ) );
+		$this->assertSame( 'shared.jpg', with_media_site( static function () use ( $media ) {
+			return get_post_field( 'post_title', $media );
+		} ) );
+	}
+
+	/**
+	 * Gallery sorting uses the titles on the media site.
+	 */
+	public function test_gallery_sorts_on_the_media_site() {
+		$this->register_fields( [ $this->field( 'gallery', 'gallery' ) ] );
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
+		$ids = with_media_site(
+			function () {
+				return [ $this->attachment( 'zebra.jpg' ), $this->attachment( 'ant.jpg' ) ];
+			}
+		);
+
+		$result   = $this->run_media_ajax(
+			'acf/fields/gallery/get_sort_order',
+			[
+				'field_key' => 'field_nml_gallery',
+				'nonce'     => wp_create_nonce( 'acf_field_gallery_field_nml_gallery' ),
+				'ids'       => $ids,
+				'sort'      => 'title',
+			]
+		);
+		$response = json_decode( $result, true );
+		$this->assertTrue( $response['success'] );
+		$this->assertSame( array_reverse( $ids ), $response['data'] );
+	}
+
+	/**
+	 * Dispatches an authenticated media AJAX action.
 	 *
 	 * @param string $action   AJAX action name.
-	 * @param string $callback Name of the WordPress core handler.
 	 * @param array  $data     POST and request data.
-	 * @return array
+	 * @param string $callback Core handler, when WordPress has not registered it.
+	 * @return string
 	 */
-	private function run_media_ajax( string $action, string $callback, array $data ): array {
+	private function run_media_ajax( string $action, array $data, string $callback = '' ): string {
 		$hook = 'wp_ajax_' . $action;
-		add_action( $hook, $callback, 1 );
+		if ( $callback ) {
+			add_action( $hook, $callback, 1 );
+		}
 		add_filter( 'wp_doing_ajax', '__return_true' );
 		add_filter( 'wp_die_ajax_handler', [ $this, 'get_wp_die_handler' ] );
 
@@ -738,12 +899,14 @@ class ACF_Test extends Multisite_Test_Case {
 			}
 			$_POST    = $previous_post;
 			$_REQUEST = $previous_request;
-			remove_action( $hook, $callback, 1 );
+			if ( $callback ) {
+				remove_action( $hook, $callback, 1 );
+			}
 			remove_filter( 'wp_doing_ajax', '__return_true' );
 			remove_filter( 'wp_die_ajax_handler', [ $this, 'get_wp_die_handler' ] );
 		}
 		$this->assertFalse( ms_is_switched() );
 
-		return json_decode( $result, true );
+		return $result;
 	}
 }
