@@ -649,6 +649,26 @@ function filter_media_list_columns( array $columns ): array {
 add_filter( 'manage_upload_columns', __NAMESPACE__ . '\filter_media_list_columns', 20 );
 
 /**
+ * Keeps a user's hidden "Uploaded to" column hidden after it is renamed on non-media sites.
+ *
+ * @param string[]  $hidden Hidden column slugs.
+ * @param WP_Screen $screen Current screen.
+ * @return string[] Hidden column slugs.
+ */
+function filter_media_list_hidden_columns( $hidden, $screen ) {
+	if ( is_media_site() || ! is_array( $hidden ) || ! $screen instanceof \WP_Screen || 'upload' !== $screen->id ) {
+		return $hidden;
+	}
+
+	if ( in_array( 'parent', $hidden, true ) && ! in_array( 'network_media_parent', $hidden, true ) ) {
+		$hidden[] = 'network_media_parent';
+	}
+
+	return $hidden;
+}
+add_filter( 'hidden_columns', __NAMESPACE__ . '\filter_media_list_hidden_columns', 10, 2 );
+
+/**
  * Mirrors the sortable `parent` column slug to `network_media_parent` on non-media sites.
  *
  * @param array $columns Sortable columns keyed by column slug.
@@ -887,6 +907,11 @@ function render_upload_screen_empty_edit_link_style() {
 		cursor: default;
 		pointer-events: none;
 		text-decoration: none;
+	}
+	/* Empty Trash is blocked by block_unsafe_upload_actions() on non-media sites. */
+	.wp-list-table.media ~ .tablenav input[name="delete_all"],
+	.tablenav input[name="delete_all"] {
+		display: none;
 	}
 	</style>
 	<?php

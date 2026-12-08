@@ -1921,4 +1921,18 @@ class Test_Admin extends Multisite_Test_Case {
 			remove_filter( 'network-media-library/site_id', $site_id_filter, 20 );
 		}
 	}
+
+	/**
+	 * A user's hidden "Uploaded to" column stays hidden after the column is renamed.
+	 */
+	public function test_media_list_hidden_parent_column_maps_to_renamed_column() {
+		$screen = \WP_Screen::get( 'upload' );
+
+		$this->assertSame(
+			[ 'parent', 'network_media_parent' ],
+			\Network_Media_Library\filter_media_list_hidden_columns( [ 'parent' ], $screen )
+		);
+		$this->assertSame( [ 'author' ], \Network_Media_Library\filter_media_list_hidden_columns( [ 'author' ], $screen ) );
+		$this->assertSame( [ 'parent' ], \Network_Media_Library\filter_media_list_hidden_columns( [ 'parent' ], \WP_Screen::get( 'edit-post' ) ) );
+	}
 }
