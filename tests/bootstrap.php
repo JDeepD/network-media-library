@@ -10,7 +10,11 @@ if ( ! $tests_dir ) {
 	$tests_dir = dirname( __DIR__ ) . '/.wp-tests';
 }
 
-$scf_plugin = $tests_dir . '/secure-custom-fields/secure-custom-fields.php';
+$scf_plugin = '';
+if ( is_readable( $tests_dir . '/scf-release-name' ) ) {
+	// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Read the local path before bootstrapping WordPress.
+	$scf_plugin = $tests_dir . '/' . trim( file_get_contents( $tests_dir . '/scf-release-name' ) ) . '/secure-custom-fields.php';
+}
 
 if ( is_readable( $tests_dir . '/release-name' ) ) {
 	// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Read the local path before bootstrapping WordPress.
