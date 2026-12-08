@@ -419,3 +419,88 @@ if ( did_action( 'wp_loaded' ) ) {
 } else {
 	add_action( 'wp_loaded', __NAMESPACE__ . '\replace_content_tags_filter' );
 }
+
+/**
+ * Filters the custom logo output so a logo from the network media library site is shown.
+ *
+ * `get_custom_logo()` renders nothing when `has_custom_logo()` is false, and `has_custom_logo()` checks
+ * `wp_attachment_is_image()` on the local site, which has no hook. This renders the logo with core's markup.
+ *
+ * @param string $html    Custom logo HTML output.
+ * @param int    $blog_id ID of the blog to get the custom logo for.
+ * @return string Custom logo HTML output.
+ */
+function filter_get_custom_logo( $html, $blog_id ) {
+	$callback = static function () use ( $html, $blog_id ) {
+		$custom_logo_id = (int) get_theme_mod( 'custom_logo' );
+
+		if ( ! should_switch_for_attachment( $custom_logo_id ) || ! attachment_is_image( $custom_logo_id ) ) {
+			return $html;
+		}
+
+		return get_custom_logo_html( $custom_logo_id, $blog_id );
+	};
+
+	if ( ! empty( $blog_id ) && get_current_blog_id() !== (int) $blog_id ) {
+		return with_blog( (int) $blog_id, $callback );
+	}
+
+	return $callback();
+}
+add_filter( 'get_custom_logo', __NAMESPACE__ . '\filter_get_custom_logo', 0, 2 );
+
+/**
+ * Returns the custom logo markup for an image on the network media library site.
+ *
+ * This matches the markup of `get_custom_logo()` in WordPress 7.1.
+ *
+ * @param int $custom_logo_id Custom logo attachment ID.
+ * @param int $blog_id        ID of the blog to get the custom logo for.
+ * @return string Custom logo markup.
+ */
+function get_custom_logo_html( int $custom_logo_id, $blog_id ): string {
+	$custom_logo_attr = [
+		'class'   => 'custom-logo',
+		'loading' => false,
+	];
+
+	$unlink_homepage_logo = (bool) get_theme_support( 'custom-logo', 'unlink-homepage-logo' );
+
+	if ( $unlink_homepage_logo && is_front_page() && ! is_paged() ) {
+		// The logo is decorative on the home page.
+		$custom_logo_attr['alt'] = '';
+	} else {
+		$image_alt = with_media_site(
+			static function () use ( $custom_logo_id ) {
+				return get_post_meta( $custom_logo_id, '_wp_attachment_image_alt', true );
+			}
+		);
+
+		if ( empty( $image_alt ) ) {
+			$custom_logo_attr['alt'] = get_bloginfo( 'name', 'display' );
+		}
+	}
+
+	/** This filter is documented in wp-includes/general-template.php */
+	$custom_logo_attr = apply_filters( 'get_custom_logo_image_attributes', $custom_logo_attr, $custom_logo_id, $blog_id );
+
+	$image = get_attachment_image( $custom_logo_id, 'full', false, $custom_logo_attr );
+
+	if ( ! $image ) {
+		return '';
+	}
+
+	if ( $unlink_homepage_logo && is_front_page() && ! is_paged() ) {
+		return sprintf( '<span class="custom-logo-link">%1$s</span>', $image );
+	}
+
+	$is_current   = is_front_page() || ( is_home() && ( (int) get_option( 'page_for_posts' ) !== get_queried_object_id() ) );
+	$aria_current = ( ! is_paged() && $is_current ) ? ' aria-current="page"' : '';
+
+	return sprintf(
+		'<a href="%1$s" class="custom-logo-link" rel="home"%2$s>%3$s</a>',
+		esc_url( home_url( '/' ) ),
+		$aria_current,
+		$image
+	);
+}

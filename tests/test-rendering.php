@@ -14,6 +14,7 @@ use function Network_Media_Library\filter_post_gallery;
 use function Network_Media_Library\get_attachment_caption;
 use function Network_Media_Library\get_attachment_image;
 use function Network_Media_Library\get_attachment_url;
+use function Network_Media_Library\has_custom_logo;
 use function Network_Media_Library\is_media_site_attachment;
 use function Network_Media_Library\prime_post_thumbnail_caches;
 use function Network_Media_Library\with_blog;
@@ -437,6 +438,47 @@ class Test_Rendering extends Multisite_Test_Case {
 		$this->assertFalse( $is_media );
 		$this->assertSame( $local_url, $url );
 		$this->assertFalse( is_media_site_attachment( 0 ) );
+	}
+
+	/**
+	 * A custom logo from the media site is rendered on a content site.
+	 */
+	public function test_custom_logo_from_media_site() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+
+		$this->update_media_meta( $attachment_id, '_wp_attachment_image_alt', 'Network logo' );
+		set_theme_mod( 'custom_logo', $attachment_id );
+
+		$html = get_custom_logo();
+
+		$this->assertTrue( has_custom_logo() );
+		$this->assertStringContainsString( '<a href="' . esc_url( home_url( '/' ) ) . '" class="custom-logo-link" rel="home">', $html );
+		$this->assertStringContainsString( 'src="' . esc_url( $url ) . '"', $html );
+		$this->assertStringContainsString( 'class="custom-logo"', $html );
+		$this->assertStringContainsString( 'alt="Network logo"', $html );
+		$this->assertStringNotContainsString( 'loading=', $html );
+	}
+
+	/**
+	 * A custom logo without alt text falls back to the content site's name.
+	 */
+	public function test_custom_logo_alt_falls_back_to_local_site_name() {
+		list( $attachment_id ) = $this->create_media_image();
+
+		update_option( 'blogname', 'Content Site' );
+		set_theme_mod( 'custom_logo', $attachment_id );
+
+		$this->assertStringContainsString( 'alt="Content Site"', get_custom_logo() );
+	}
+
+	/**
+	 * A custom logo that isn't an image on the media site isn't rendered.
+	 */
+	public function test_custom_logo_that_is_not_an_image() {
+		set_theme_mod( 'custom_logo', $this->create_media_document() );
+
+		$this->assertFalse( has_custom_logo() );
+		$this->assertSame( '', get_custom_logo() );
 	}
 
 	/**

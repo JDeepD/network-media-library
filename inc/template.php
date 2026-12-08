@@ -9,13 +9,14 @@
  * - `wp_get_attachment_url()`: use `get_attachment_url()`.
  * - `wp_get_attachment_caption()` and `get_the_post_thumbnail_caption()`: use `get_attachment_caption()`.
  * - `wp_attachment_is_image()` and `wp_attachment_is()`: use `attachment_is_image()`.
+ * - `has_custom_logo()`: use `has_custom_logo()` in this namespace.
  * - `wp_get_attachment_image()` called directly, for alt text, srcset and sizes: use `get_attachment_image()`.
  * - `wp_get_attachment_link()`, `wp_get_attachment_metadata()`, `get_attached_file()`, `wp_mime_type_icon()`,
  *   and `get_post()` or `get_post_meta()` for an attachment.
  *
  * These work without help: `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`,
- * `get_the_post_thumbnail()`, `the_post_thumbnail()`, `get_the_post_thumbnail_url()`, content images, and the
- * gallery shortcode.
+ * `get_the_post_thumbnail()`, `the_post_thumbnail()`, `get_the_post_thumbnail_url()`, `get_custom_logo()`,
+ * `the_custom_logo()`, content images, and the gallery shortcode.
  *
  * @package network-media-library
  */
@@ -85,4 +86,26 @@ function get_attachment_image( $attachment_id, $size = 'thumbnail', $icon = fals
 			return wp_get_attachment_image( $attachment_id, $size, $icon, $attr );
 		}
 	);
+}
+
+/**
+ * Determines whether a site has a custom logo, checking the logo on the site that stores it.
+ *
+ * Core's `has_custom_logo()` has no filter, so it returns false for a logo on the network media library site.
+ *
+ * @param int $blog_id Optional. ID of the blog in question. Default is the ID of the current blog.
+ * @return bool Whether the site has a custom logo or not.
+ */
+function has_custom_logo( $blog_id = 0 ): bool {
+	$callback = static function () {
+		$custom_logo_id = (int) get_theme_mod( 'custom_logo' );
+
+		return $custom_logo_id && attachment_is_image( $custom_logo_id );
+	};
+
+	if ( ! empty( $blog_id ) && get_current_blog_id() !== (int) $blog_id ) {
+		return with_blog( (int) $blog_id, $callback );
+	}
+
+	return $callback();
 }

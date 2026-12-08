@@ -49,9 +49,10 @@ Use these functions instead, or call the core function inside `Network_Media_Lib
 * `Network_Media_Library\get_attachment_caption( $attachment_id )`
 * `Network_Media_Library\attachment_is_image( $attachment_id )`
 * `Network_Media_Library\get_attachment_image( $attachment_id, $size, $icon, $attr )`
+* `Network_Media_Library\has_custom_logo( $blog_id )`
 * `Network_Media_Library\prime_post_thumbnail_caches( $posts )` loads the featured images of a list of posts in one batch. Loops do this automatically.
 
-Images in content, featured images, `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`, `get_the_post_thumbnail_url()` and galleries work without changes.
+Images in content, featured images, `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`, `get_the_post_thumbnail_url()`, `get_custom_logo()` and galleries work without changes.
 
 ## Usage
 
