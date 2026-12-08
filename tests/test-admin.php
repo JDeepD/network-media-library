@@ -185,6 +185,52 @@ class Test_Admin extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Direct unswitched filter calls handle logged-out users, ID 0, and media-site editors safely.
+	 */
+	public function test_prepare_attachment_filter_handles_edge_cases_and_unswitched_calls() {
+		$editor_id = self::factory()->user->create( [ 'role' => 'author' ] );
+		add_user_to_blog( $this->media_site_id, $editor_id, 'editor' );
+		$attachment_id = $this->create_media_attachment(
+			[
+				'file'           => 'doc.pdf',
+				'post_mime_type' => 'application/pdf',
+			]
+		);
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			$attachment = get_post( $attachment_id );
+		} finally {
+			restore_current_blog();
+		}
+
+		$raw = [
+			'editLink' => 'https://example.org/media/wp-admin/post.php?post=' . $attachment_id . '&action=edit',
+			'nonces'   => [
+				'update' => 'upd',
+				'delete' => 'del',
+			],
+		];
+
+		// Logged-out request strips editLink without switching.
+		wp_set_current_user( 0 );
+		$logged_out = apply_filters( 'wp_prepare_attachment_for_js', $raw, $attachment, false );
+		$this->assertArrayNotHasKey( 'editLink', $logged_out );
+		$this->assertArrayNotHasKey( 'delete', $logged_out['nonces'] );
+
+		// Zero attachment ID strips editLink even for a media-site editor.
+		wp_set_current_user( $editor_id );
+		$zero_post = new \WP_Post( (object) [ 'ID' => 0 ] );
+		$zero      = apply_filters( 'wp_prepare_attachment_for_js', $raw, $zero_post, false );
+		$this->assertArrayNotHasKey( 'editLink', $zero );
+
+		// Unswitched call for a valid non-image attachment preserves editLink for a media-site editor and restores cleanly.
+		$kept = apply_filters( 'wp_prepare_attachment_for_js', $raw, $attachment, false );
+		$this->assertSame( $raw['editLink'], $kept['editLink'] );
+		$this->assertFalse( ms_is_switched() );
+	}
+
+	/**
 	 * Month dropdown results come from the media site, are cached, ignore local writes, and invalidate on media writes.
 	 */
 	public function test_media_library_months_with_files_uses_cached_media_site_data() {
@@ -520,6 +566,25 @@ class Test_Admin extends Multisite_Test_Case {
 
 		$this->assertSame( 320, (int) get_option( 'thumbnail_size_w' ) );
 
+		// Adding and deleting an optional crop option on the media site also invalidates the cache.
+		$this->assertFalse( get_option( 'medium_crop' ) );
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			add_option( 'medium_crop', '1' );
+		} finally {
+			restore_current_blog();
+		}
+		$this->assertSame( '1', get_option( 'medium_crop' ) );
+
+		switch_to_blog( $this->media_site_id );
+		try {
+			delete_option( 'medium_crop' );
+		} finally {
+			restore_current_blog();
+		}
+		$this->assertFalse( get_option( 'medium_crop' ) );
+
 		// Earlier pre_option filters can still override the synced value.
 		$override = static function () {
 			return 555;
@@ -581,6 +646,16 @@ class Test_Admin extends Multisite_Test_Case {
 			$this->assertStringContainsString( 'notice-info', $subsite_notice );
 			$this->assertStringContainsString( 'add_image_size()', $subsite_notice );
 			$this->assertStringNotContainsString( 'options-media.php', $subsite_notice );
+
+			// A media-site member without manage_options also gets no link to the media site's settings.
+			$media_subscriber = self::factory()->user->create( [ 'role' => 'administrator' ] );
+			add_user_to_blog( $this->media_site_id, $media_subscriber, 'subscriber' );
+			wp_set_current_user( $media_subscriber );
+			ob_start();
+			do_action( 'admin_notices' );
+			$subscriber_notice = ob_get_clean();
+			$this->assertStringContainsString( 'notice-info', $subscriber_notice );
+			$this->assertStringNotContainsString( 'options-media.php', $subscriber_notice );
 
 			// Use a fresh media-site option cache state by changing values before measuring switches.
 			switch_to_blog( $this->media_site_id );
@@ -954,6 +1029,14 @@ class Test_Admin extends Multisite_Test_Case {
 		try {
 			set_current_screen( 'edit' );
 			do_action( 'parse_request', $GLOBALS['wp'] );
+			$this->assertFalse( ms_is_switched() );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+
+			// Non-attachment wp() queries on upload.php are not switched.
+			set_current_screen( 'upload' );
+			$post_wp             = new \WP();
+			$post_wp->query_vars = [ 'post_type' => 'post' ];
+			do_action( 'parse_request', $post_wp );
 			$this->assertFalse( ms_is_switched() );
 			$this->assertSame( $this->content_site_id, get_current_blog_id() );
 

@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace Network_Media_Library;
 
 use stdClass;
+use WP;
 use WP_Post;
 use WP_Query;
 
@@ -169,27 +170,45 @@ function is_upload_screen(): bool {
 }
 
 /**
- * Tracks whether Network Media Library currently holds a site switch for `upload.php` list mode.
+ * Tracks whether Network Media Library currently holds a query switch for `upload.php` list mode.
  *
- * Separate flags for the main query and the list-table loop guarantee balanced switching even when
- * `parse_request` fires more than once (where WordPress deduplicates named callbacks) or when
- * `loop_no_results` fires repeatedly on an empty table.
+ * Prevents double-switching when `parse_request` fires more than once (where WordPress
+ * deduplicates named callbacks).
  *
- * @param string    $slot Switch slot (`query` or `loop`).
- * @param bool|null $set  Optional new state to store.
- * @return bool Current (or newly stored) state for the slot.
+ * @param bool|null $set Optional new state to store.
+ * @return bool Current (or newly stored) query switch state.
  */
-function media_list_switch_state( string $slot, $set = null ): bool {
-	static $state = [
-		'query' => false,
-		'loop'  => false,
-	];
+function media_list_query_switched( $set = null ): bool {
+	static $switched = false;
 
 	if ( is_bool( $set ) ) {
-		$state[ $slot ] = $set;
+		$switched = $set;
 	}
 
-	return ! empty( $state[ $slot ] );
+	return $switched;
+}
+
+/**
+ * Tracks the exact `WP_Query` instance holding an active `upload.php` list-table loop switch.
+ *
+ * Matching on object identity ensures `loop_end` / `loop_no_results` restores the exact query
+ * that switched even if `$GLOBALS['wp_the_query']` changes mid-loop, and prevents unmatched
+ * restores when `loop_no_results` fires repeatedly on an empty table.
+ *
+ * @param string        $action One of `get`, `set`, or `clear`.
+ * @param WP_Query|null $query  Query instance when `$action` is `set`.
+ * @return WP_Query|null Active switched query instance, or null when unswitched.
+ */
+function media_list_loop_query( string $action = 'get', $query = null ) {
+	static $active_query = null;
+
+	if ( 'set' === $action && $query instanceof WP_Query ) {
+		$active_query = $query;
+	} elseif ( 'clear' === $action ) {
+		$active_query = null;
+	}
+
+	return $active_query;
 }
 
 /**
@@ -199,9 +218,15 @@ function media_list_switch_state( string $slot, $set = null ): bool {
  * split queries, `post-queries` caching (keyed by the media site's `last_changed`), and post/meta
  * cache priming all execute in the media site's context. Restoring happens right after
  * `WP::query_posts()` returns on `pre_handle_404` (with `wp` as a fallback).
+ *
+ * @param WP|null $wp Current WordPress environment instance.
  */
-function switch_for_media_list() {
+function switch_for_media_list( $wp = null ) {
 	if ( is_media_site() || ! is_upload_screen() ) {
+		return;
+	}
+
+	if ( $wp instanceof WP && isset( $wp->query_vars['post_type'] ) && 'attachment' !== $wp->query_vars['post_type'] ) {
 		return;
 	}
 
@@ -209,11 +234,11 @@ function switch_for_media_list() {
 	add_action( 'loop_end', __NAMESPACE__ . '\restore_after_media_list_loop', 999 );
 	add_action( 'loop_no_results', __NAMESPACE__ . '\restore_after_media_list_loop', 999 );
 
-	if ( media_list_switch_state( 'query' ) ) {
+	if ( media_list_query_switched() ) {
 		return;
 	}
 
-	media_list_switch_state( 'query', true );
+	media_list_query_switched( true );
 	switch_to_media_site();
 
 	add_filter( 'pre_handle_404', __NAMESPACE__ . '\restore_after_media_list_query', 0 );
@@ -240,11 +265,11 @@ function restore_after_media_list_wp() {
 	remove_filter( 'pre_handle_404', __NAMESPACE__ . '\restore_after_media_list_query', 0 );
 	remove_action( 'wp', __NAMESPACE__ . '\restore_after_media_list_wp', 0 );
 
-	if ( ! media_list_switch_state( 'query' ) ) {
+	if ( ! media_list_query_switched() ) {
 		return;
 	}
 
-	media_list_switch_state( 'query', false );
+	media_list_query_switched( false );
 	restore_current_blog();
 }
 
@@ -261,15 +286,15 @@ function switch_for_media_list_loop( $query ) {
 		return;
 	}
 
-	if ( ! ( $query instanceof WP_Query ) || ! $query->is_main_query() ) {
+	if ( ! ( $query instanceof WP_Query ) || ! $query->is_main_query() || 'attachment' !== $query->get( 'post_type' ) ) {
 		return;
 	}
 
-	if ( media_list_switch_state( 'loop' ) ) {
+	if ( null !== media_list_loop_query() ) {
 		return;
 	}
 
-	media_list_switch_state( 'loop', true );
+	media_list_loop_query( 'set', $query );
 	switch_to_media_site();
 }
 
@@ -279,15 +304,11 @@ function switch_for_media_list_loop( $query ) {
  * @param WP_Query $query The query instance ending its loop.
  */
 function restore_after_media_list_loop( $query ) {
-	if ( ! ( $query instanceof WP_Query ) || ! $query->is_main_query() ) {
+	if ( ! ( $query instanceof WP_Query ) || media_list_loop_query() !== $query ) {
 		return;
 	}
 
-	if ( ! media_list_switch_state( 'loop' ) ) {
-		return;
-	}
-
-	media_list_switch_state( 'loop', false );
+	media_list_loop_query( 'clear' );
 	restore_current_blog();
 }
 
@@ -573,7 +594,7 @@ function media_site_has_attachment_mime_prefix( string $mime_prefix ): bool {
 		$found        = false;
 		$cached       = wp_cache_get( $cache_key, CACHE_GROUP, false, $found );
 
-		if ( ! $found ) {
+		if ( ! $found || ! is_int( $cached ) ) {
 			global $wpdb;
 
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches wp_enqueue_media() playlist existence query; cached per media-site posts last_changed.
@@ -764,8 +785,8 @@ add_action( 'deleted_option', __NAMESPACE__ . '\invalidate_image_size_options_ca
  * @param mixed  $default_value Fallback value when the option does not exist.
  * @return mixed Media-site option value, fallback default, or original `$pre_option`.
  */
-function filter_pre_image_size_option( $pre_option, $option, $default_value = false ) {
-	if ( false !== $pre_option || is_media_site() || get_current_blog_id() === get_site_id() ) {
+function filter_pre_image_size_option( $pre_option, $option = '', $default_value = false ) {
+	if ( false !== $pre_option || ! is_string( $option ) || '' === $option || is_media_site() || get_current_blog_id() === get_site_id() ) {
 		return $pre_option;
 	}
 
@@ -790,8 +811,8 @@ function filter_pre_image_size_option( $pre_option, $option, $default_value = fa
  * @param string $option Option name.
  * @return mixed Media-site option value, or false if the option does not exist on the media site.
  */
-function filter_image_size_option( $value, $option ) {
-	if ( is_media_site() || get_current_blog_id() === get_site_id() ) {
+function filter_image_size_option( $value, $option = '' ) {
+	if ( ! is_string( $option ) || '' === $option || is_media_site() || get_current_blog_id() === get_site_id() ) {
 		return $value;
 	}
 
@@ -858,14 +879,18 @@ function render_media_settings_notice() {
 	$media_site_id = get_site_id();
 
 	if ( $user_id && get_site( $media_site_id ) && ( is_super_admin( $user_id ) || is_user_member_of_blog( $user_id, $media_site_id ) ) ) {
-		$settings_url = with_media_site(
-			static function () {
-				// Prime the option cache during the same switch so form_option() needs no second switch.
-				get_media_site_image_size_options();
+		$resolve_url = static function () {
+			// Prime the option cache during the same switch so form_option() needs no second switch.
+			get_media_site_image_size_options();
 
-				return current_user_can( 'manage_options' ) ? admin_url( 'options-media.php' ) : '';
-			}
-		);
+			return current_user_can( 'manage_options' ) ? admin_url( 'options-media.php' ) : '';
+		};
+
+		if ( get_current_blog_id() === $media_site_id ) {
+			$settings_url = $resolve_url();
+		} else {
+			$settings_url = with_media_site( $resolve_url );
+		}
 	}
 
 	if ( $settings_url ) {
