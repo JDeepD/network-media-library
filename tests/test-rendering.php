@@ -8,7 +8,9 @@
 namespace Network_Media_Library\Tests;
 
 use RuntimeException;
+use WP_Query;
 use function Network_Media_Library\filter_post_gallery;
+use function Network_Media_Library\prime_post_thumbnail_caches;
 use function Network_Media_Library\with_blog;
 
 /**
@@ -346,6 +348,191 @@ class Test_Rendering extends Multisite_Test_Case {
 
 		$this->assertSame( $attachment_id, $local_id );
 		$this->assertFalse( wp_get_attachment_image_src( $attachment_id, 'full' ) );
+	}
+
+	/**
+	 * Featured images in the main loop are loaded in one batch.
+	 */
+	public function test_main_loop_featured_images_load_in_one_batch() {
+		$this->assertSame(
+			$this->count_main_loop_queries( 2 ),
+			$this->count_main_loop_queries( 5 ),
+			'The number of queries should not grow with the number of featured images.'
+		);
+	}
+
+	/**
+	 * Featured images in a custom loop are loaded in one batch, even after core primed them on the local site.
+	 */
+	public function test_custom_loop_featured_images_load_in_one_batch() {
+		$this->assertSame(
+			$this->count_custom_loop_queries( 2 ),
+			$this->count_custom_loop_queries( 5 ),
+			'The number of queries should not grow with the number of featured images.'
+		);
+	}
+
+	/**
+	 * The public helper loads featured images for a list of posts in one batch.
+	 */
+	public function test_prime_post_thumbnail_caches_loads_posts_in_one_batch() {
+		$this->assertSame(
+			$this->count_primed_posts_queries( 2 ),
+			$this->count_primed_posts_queries( 5 ),
+			'The number of queries should not grow with the number of featured images.'
+		);
+	}
+
+	/**
+	 * Counts the queries made while rendering featured images in the main loop.
+	 *
+	 * @param int $count Number of posts.
+	 * @return int Number of queries.
+	 */
+	private function count_main_loop_queries( $count ) {
+		global $wpdb;
+
+		$post_ids = $this->create_posts_with_media_thumbnails( $count );
+
+		// phpcs:disable WordPress.WP.GlobalVariablesOverride.Prohibited -- Simulate the main query.
+		$GLOBALS['wp_the_query'] = new WP_Query( $this->get_query_args( $post_ids ) );
+		$GLOBALS['wp_query']     = $GLOBALS['wp_the_query'];
+		// phpcs:enable
+
+		$html    = '';
+		$queries = $wpdb->num_queries;
+		while ( have_posts() ) {
+			the_post();
+			$html .= get_the_post_thumbnail( null, 'medium' );
+		}
+		$queries = $wpdb->num_queries - $queries;
+		wp_reset_postdata();
+
+		$this->assertSame( $count, substr_count( $html, 'alt="Alt ' ) );
+
+		return $queries;
+	}
+
+	/**
+	 * Counts the queries made while rendering featured images in a custom loop.
+	 *
+	 * @param int $count Number of posts.
+	 * @return int Number of queries.
+	 */
+	private function count_custom_loop_queries( $count ) {
+		global $wpdb;
+
+		$query = new WP_Query( $this->get_query_args( $this->create_posts_with_media_thumbnails( $count ) ) );
+
+		// The Query Loop and Latest Posts blocks prime featured images on the local site before their loop.
+		update_post_thumbnail_cache( $query );
+
+		$html    = '';
+		$queries = $wpdb->num_queries;
+		while ( $query->have_posts() ) {
+			$query->the_post();
+			$html .= get_the_post_thumbnail( null, 'medium' );
+		}
+		$queries = $wpdb->num_queries - $queries;
+		wp_reset_postdata();
+
+		$this->assertSame( $count, substr_count( $html, 'alt="Alt ' ) );
+
+		return $queries;
+	}
+
+	/**
+	 * Counts the queries made while rendering featured images for posts primed with the public helper.
+	 *
+	 * @param int $count Number of posts.
+	 * @return int Number of queries.
+	 */
+	private function count_primed_posts_queries( $count ) {
+		global $wpdb;
+
+		$posts = get_posts( $this->get_query_args( $this->create_posts_with_media_thumbnails( $count ) ) );
+
+		$html    = '';
+		$queries = $wpdb->num_queries;
+		prime_post_thumbnail_caches( $posts );
+		foreach ( $posts as $post ) {
+			$html .= get_the_post_thumbnail( $post, 'medium' );
+		}
+		$queries = $wpdb->num_queries - $queries;
+
+		$this->assertSame( $count, substr_count( $html, 'alt="Alt ' ) );
+
+		return $queries;
+	}
+
+	/**
+	 * Returns query arguments that fetch the given posts in order.
+	 *
+	 * @param int[] $post_ids Post IDs.
+	 * @return array Query arguments.
+	 */
+	private function get_query_args( array $post_ids ) {
+		return [
+			'post__in'       => $post_ids,
+			'orderby'        => 'post__in',
+			'posts_per_page' => -1,
+		];
+	}
+
+	/**
+	 * Creates content site posts whose featured images are uncached media site attachments.
+	 *
+	 * @param int $count Number of posts.
+	 * @return int[] Post IDs.
+	 */
+	private function create_posts_with_media_thumbnails( $count ) {
+		$attachment_ids = with_blog(
+			$this->media_site_id,
+			static function () use ( $count ) {
+				$attachment_ids = [];
+				for ( $i = 0; $i < $count; $i++ ) {
+					$file          = '2024/01/batch-' . wp_generate_password( 8, false ) . '.jpg';
+					$attachment_id = self::factory()->attachment->create_object(
+						[
+							'file'           => $file,
+							'post_mime_type' => 'image/jpeg',
+						]
+					);
+					wp_update_attachment_metadata(
+						$attachment_id,
+						[
+							'width'  => 640,
+							'height' => 480,
+							'file'   => $file,
+							'sizes'  => [
+								'medium' => [
+									'file'      => wp_basename( $file, '.jpg' ) . '-300x225.jpg',
+									'width'     => 300,
+									'height'    => 225,
+									'mime-type' => 'image/jpeg',
+								],
+							],
+						]
+					);
+					update_post_meta( $attachment_id, '_wp_attachment_image_alt', 'Alt ' . $i );
+					clean_post_cache( $attachment_id );
+					$attachment_ids[] = $attachment_id;
+				}
+
+				return $attachment_ids;
+			}
+		);
+
+		$post_ids = [];
+		foreach ( $attachment_ids as $attachment_id ) {
+			// Keep post IDs apart from attachment IDs, so priming posts on the wrong site can't load the attachments.
+			$post_id = self::factory()->post->create( [ 'import_id' => $attachment_id + 100000 ] );
+			$this->assertSame( $attachment_id + 100000, $post_id );
+			update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+			$post_ids[] = $post_id;
+		}
+
+		return $post_ids;
 	}
 
 	/**

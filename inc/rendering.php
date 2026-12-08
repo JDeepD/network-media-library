@@ -9,6 +9,9 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+use WP_Post;
+use WP_Query;
+
 /**
  * Returns whether rendering an attachment should switch to the network media library site.
  *
@@ -84,7 +87,8 @@ add_filter( 'wp_get_attachment_image_src', __NAMESPACE__ . '\filter_wp_get_attac
  *
  * Core fires `begin_fetch_post_thumbnail_html` and `end_fetch_post_thumbnail_html` around `wp_get_attachment_image()`
  * in `get_the_post_thumbnail()`, so the alt text, srcset, sizes and attributes come from the media site. This runs
- * last so other callbacks on the action run on the local site.
+ * last so other callbacks on the action run on the local site. Before switching, the featured images of the
+ * running loop are loaded in one batch.
  *
  * @param int $post_id      The post ID.
  * @param int $thumbnail_id The post thumbnail ID.
@@ -93,6 +97,10 @@ function begin_post_thumbnail( $post_id, $thumbnail_id ) { // phpcs:ignore Gener
 	$switch = should_switch_for_attachment( $thumbnail_id );
 
 	if ( $switch ) {
+		foreach ( get_running_loops() as $query ) {
+			prime_post_thumbnail_caches( $query );
+		}
+
 		switch_to_media_site();
 	}
 
@@ -129,6 +137,129 @@ function post_thumbnail_switched( $switched = null ): bool {
 	$stack[] = $switched;
 
 	return $switched;
+}
+
+/**
+ * Remembers the query whose loop started last, so its featured images can be loaded together.
+ *
+ * @param WP_Query $query The query.
+ */
+function remember_loop( $query ) {
+	latest_loop( $query );
+}
+add_action( 'loop_start', __NAMESPACE__ . '\remember_loop' );
+
+/**
+ * Stores or returns the query whose loop started last.
+ *
+ * @param WP_Query|null $query The query to store, or null to return the stored one.
+ * @return WP_Query|null The query whose loop started last.
+ */
+function latest_loop( $query = null ) {
+	static $latest = null;
+
+	if ( $query instanceof WP_Query ) {
+		$latest = $query;
+	}
+
+	return $latest;
+}
+
+/**
+ * Returns the queries whose loops are running.
+ *
+ * Core only loads featured images for the main loop. This also covers the latest custom loop, such as the
+ * Query Loop and Latest Posts blocks.
+ *
+ * @return WP_Query[] Running queries.
+ */
+function get_running_loops(): array {
+	$queries = [];
+
+	if ( in_the_loop() ) {
+		$queries[] = $GLOBALS['wp_query'];
+	}
+
+	$latest = latest_loop();
+
+	if ( $latest && $latest->in_the_loop && ! in_array( $latest, $queries, true ) ) {
+		$queries[] = $latest;
+	}
+
+	return $queries;
+}
+
+/**
+ * Loads the featured images of a set of posts in one batch.
+ *
+ * Core's `update_post_thumbnail_cache()` looks for every featured image on the current site. This loads featured
+ * images from the network media library site with one switch, and local ones from the current site. Featured images
+ * in the main loop and in custom loops load automatically when the first one renders. Call this for posts that
+ * are rendered outside a loop.
+ *
+ * @param WP_Query|WP_Post[]|int[] $posts A query, or posts or post IDs on the current site.
+ */
+function prime_post_thumbnail_caches( $posts ) {
+	$query = null;
+
+	if ( $posts instanceof WP_Query ) {
+		if ( ! empty( $posts->network_media_library_thumbnails_cached ) ) {
+			return;
+		}
+
+		$query = $posts;
+		$posts = $query->posts;
+	}
+
+	$post_ids = [];
+
+	foreach ( (array) $posts as $post ) {
+		if ( is_object( $post ) && isset( $post->ID ) ) {
+			$post_ids[] = (int) $post->ID;
+		} elseif ( is_numeric( $post ) ) {
+			$post_ids[] = (int) $post;
+		}
+	}
+
+	_prime_post_caches( $post_ids, false, true );
+
+	$local_ids  = [];
+	$media_ids  = [];
+	$is_on_site = ( get_site_id() === get_current_blog_id() );
+
+	foreach ( $post_ids as $post_id ) {
+		$thumbnail_id = (int) get_post_thumbnail_id( $post_id );
+
+		if ( ! $thumbnail_id ) {
+			continue;
+		}
+
+		if ( ! $is_on_site && is_media_site_attachment( $thumbnail_id ) ) {
+			$media_ids[] = $thumbnail_id;
+		} else {
+			$local_ids[] = $thumbnail_id;
+		}
+	}
+
+	if ( $local_ids ) {
+		_prime_post_caches( array_unique( $local_ids ), false, true );
+	}
+
+	if ( $media_ids ) {
+		with_media_site(
+			static function () use ( $media_ids ) {
+				_prime_post_caches( array_unique( $media_ids ), false, true );
+			}
+		);
+	}
+
+	if ( $query ) {
+		// Core primes featured images on the current site unless this is set.
+		$query->thumbnails_cached = true;
+
+		// Blocks run update_post_thumbnail_cache() on the current site before their loop, which sets the flag above.
+		$query->network_media_library_thumbnails_cached = true;
+	}
 }
 
 /**
