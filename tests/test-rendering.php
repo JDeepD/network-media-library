@@ -9,7 +9,12 @@ namespace Network_Media_Library\Tests;
 
 use RuntimeException;
 use WP_Query;
+use function Network_Media_Library\attachment_is_image;
 use function Network_Media_Library\filter_post_gallery;
+use function Network_Media_Library\get_attachment_caption;
+use function Network_Media_Library\get_attachment_image;
+use function Network_Media_Library\get_attachment_url;
+use function Network_Media_Library\is_media_site_attachment;
 use function Network_Media_Library\prime_post_thumbnail_caches;
 use function Network_Media_Library\with_blog;
 
@@ -381,6 +386,57 @@ class Test_Rendering extends Multisite_Test_Case {
 			$this->count_primed_posts_queries( 5 ),
 			'The number of queries should not grow with the number of featured images.'
 		);
+	}
+
+	/**
+	 * Attachment helpers look up media site attachments on the media site.
+	 */
+	public function test_attachment_helpers_use_media_site() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$document_id                 = $this->create_media_document();
+
+		with_blog(
+			$this->media_site_id,
+			static function () use ( $attachment_id ) {
+				wp_update_post(
+					[
+						'ID'           => $attachment_id,
+						'post_excerpt' => 'Canola in bloom',
+					]
+				);
+			}
+		);
+
+		$this->assertFalse( wp_get_attachment_url( $attachment_id ), 'Core has no hook before its local lookup.' );
+		$this->assertSame( $url, get_attachment_url( $attachment_id ) );
+		$this->assertSame( 'Canola in bloom', get_attachment_caption( $attachment_id ) );
+		$this->assertTrue( attachment_is_image( $attachment_id ) );
+		$this->assertFalse( attachment_is_image( $document_id ) );
+		$this->assertStringContainsString( 'srcset="', get_attachment_image( $attachment_id, 'medium' ) );
+		$this->assertFalse( get_attachment_url( 0 ) );
+		$this->assertSame( $this->content_site_id, get_current_blog_id() );
+	}
+
+	/**
+	 * Attachment helpers look up attachments the site marks as local on the local site.
+	 */
+	public function test_attachment_helpers_respect_local_attachments() {
+		list( $media_id )             = $this->create_media_image();
+		list( $local_id, $local_url ) = $this->create_local_image( $media_id );
+		$filter                       = static function ( $is_media, $attachment_id ) use ( $local_id ) {
+			return $local_id === $attachment_id ? false : $is_media;
+		};
+
+		$this->assertTrue( is_media_site_attachment( $local_id ) );
+
+		add_filter( 'network-media-library/is_media_site_attachment', $filter, 10, 2 );
+		$is_media = is_media_site_attachment( $local_id );
+		$url      = get_attachment_url( $local_id );
+		remove_filter( 'network-media-library/is_media_site_attachment', $filter, 10 );
+
+		$this->assertFalse( $is_media );
+		$this->assertSame( $local_url, $url );
+		$this->assertFalse( is_media_site_attachment( 0 ) );
 	}
 
 	/**

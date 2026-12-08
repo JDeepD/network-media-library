@@ -31,6 +31,28 @@ add_filter( 'network-media-library/site_id', function( $site_id ) {
 
 For custom integrations, filter `network-media-library/ajax_actions` to change the list of authenticated AJAX actions (without the `wp_ajax_` prefix). Register this filter before Network Media Library loads, for example in an earlier mu-plugin loader. The `network-media-library/rest_routes` filter changes the list of route prefixes that switch to the media site during REST dispatch.
 
+Outside the media site, every attachment ID is treated as an attachment on the media site. If a site still uses attachments that were uploaded to it before the plugin was installed, filter `network-media-library/is_media_site_attachment` to return `false` for those IDs so they're rendered from that site. This runs for every image, so keep it cheap:
+
+```php
+add_filter( 'network-media-library/is_media_site_attachment', function( $is_media, $attachment_id, $site_id ) {
+    return $attachment_id >= 100000; // Media site attachment IDs start at 100000 on this network.
+}, 10, 3 );
+```
+
+## Template functions
+
+Some core functions look up an attachment on the current site before they run any filter, so they return `false` or the wrong data for an attachment on the media site: `wp_get_attachment_url()`, `wp_get_attachment_caption()`, `get_the_post_thumbnail_caption()`, `wp_attachment_is_image()`, `wp_attachment_is()`, `has_custom_logo()`, `wp_get_attachment_link()`, `wp_get_attachment_metadata()`, `get_attached_file()`, `wp_mime_type_icon()`, and `get_post()` or `get_post_meta()` for an attachment. A direct call to `wp_get_attachment_image()` gets the right `src` but no alt text, `srcset` or `sizes`.
+
+Use these functions instead, or call the core function inside `Network_Media_Library\with_media_site()`:
+
+* `Network_Media_Library\get_attachment_url( $attachment_id )`
+* `Network_Media_Library\get_attachment_caption( $attachment_id )`
+* `Network_Media_Library\attachment_is_image( $attachment_id )`
+* `Network_Media_Library\get_attachment_image( $attachment_id, $size, $icon, $attr )`
+* `Network_Media_Library\prime_post_thumbnail_caches( $posts )` loads the featured images of a list of posts in one batch. Loops do this automatically.
+
+Images in content, featured images, `wp_get_attachment_image_src()`, `wp_get_attachment_image_url()`, `get_the_post_thumbnail_url()` and galleries work without changes.
+
 ## Usage
 
 Use the media library on the sites on your network just as you would normally. All media will be transparently stored on and served from the chosen central media library site.
