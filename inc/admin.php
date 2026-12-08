@@ -11,6 +11,7 @@ namespace Network_Media_Library;
 
 use stdClass;
 use WP_Post;
+use WP_Query;
 
 /**
  * Object cache group used for cached media-site metadata.
@@ -153,41 +154,248 @@ add_action( 'load-async-upload.php', __NAMESPACE__ . '\prevent_attaching', 0 );
 add_action( 'wp_ajax_upload-attachment', __NAMESPACE__ . '\prevent_attaching', 0 );
 
 /**
- * Allows access to the "List" mode on the Media screen.
+ * Returns whether the current admin request is rendering the Media Library screen (`upload.php`).
+ *
+ * @return bool Whether the current screen is the `upload` admin screen.
+ */
+function is_upload_screen(): bool {
+	if ( ! is_admin() || ! function_exists( 'get_current_screen' ) ) {
+		return false;
+	}
+
+	$screen = get_current_screen();
+
+	return ( $screen && 'upload' === $screen->id );
+}
+
+/**
+ * Tracks whether Network Media Library currently holds a site switch for `upload.php` list mode.
+ *
+ * Separate flags for the main query and the list-table loop guarantee balanced switching even when
+ * `parse_request` fires more than once (where WordPress deduplicates named callbacks) or when
+ * `loop_no_results` fires repeatedly on an empty table.
+ *
+ * @param string    $slot Switch slot (`query` or `loop`).
+ * @param bool|null $set  Optional new state to store.
+ * @return bool Current (or newly stored) state for the slot.
+ */
+function media_list_switch_state( string $slot, $set = null ): bool {
+	static $state = [
+		'query' => false,
+		'loop'  => false,
+	];
+
+	if ( is_bool( $set ) ) {
+		$state[ $slot ] = $set;
+	}
+
+	return ! empty( $state[ $slot ] );
+}
+
+/**
+ * Switches to the media site for the duration of the `upload.php` list-mode main query.
+ *
+ * Keeping the switch active through the entire `WP_Query::get_posts()` call ensures SQL building,
+ * split queries, `post-queries` caching (keyed by the media site's `last_changed`), and post/meta
+ * cache priming all execute in the media site's context. Restoring happens right after
+ * `WP::query_posts()` returns on `pre_handle_404` (with `wp` as a fallback).
  */
 function switch_for_media_list() {
-	if ( is_media_site() ) {
+	if ( is_media_site() || ! is_upload_screen() ) {
 		return;
 	}
 
-	if ( ! function_exists( 'get_current_screen' ) || ! get_current_screen() ) {
+	add_action( 'loop_start', __NAMESPACE__ . '\switch_for_media_list_loop', 0 );
+	add_action( 'loop_end', __NAMESPACE__ . '\restore_after_media_list_loop', 999 );
+	add_action( 'loop_no_results', __NAMESPACE__ . '\restore_after_media_list_loop', 999 );
+
+	if ( media_list_switch_state( 'query' ) ) {
 		return;
 	}
 
-	if ( 'upload' !== get_current_screen()->id ) {
-		return;
-	}
-
+	media_list_switch_state( 'query', true );
 	switch_to_media_site();
 
-	add_filter( 'posts_pre_query', __NAMESPACE__ . '\restore_after_media_list_query' );
-
-	add_action( 'loop_start', __NAMESPACE__ . '\switch_to_media_site', 0 );
-	add_action( 'loop_stop', 'restore_current_blog', 999 );
+	add_filter( 'pre_handle_404', __NAMESPACE__ . '\restore_after_media_list_query', 0 );
+	add_action( 'wp', __NAMESPACE__ . '\restore_after_media_list_wp', 0 );
 }
 add_action( 'parse_request', __NAMESPACE__ . '\switch_for_media_list', 0 );
 
 /**
- * Restores the blog context after the media list query starts.
+ * Restores the blog context immediately after `WP::query_posts()` finishes for the media list.
  *
- * @param array|null $value Posts to return instead of querying the database.
- * @return array|null The unchanged posts pre-query value.
+ * @param bool $preempt Whether to short-circuit default 404 handling.
+ * @return bool The unchanged `$preempt` value.
  */
-function restore_after_media_list_query( $value ) {
-	restore_current_blog();
+function restore_after_media_list_query( $preempt = false ) {
+	restore_after_media_list_wp();
 
-	return $value;
+	return $preempt;
 }
+
+/**
+ * Restores the blog context and unhooks the one-shot media list query restore callbacks.
+ */
+function restore_after_media_list_wp() {
+	remove_filter( 'pre_handle_404', __NAMESPACE__ . '\restore_after_media_list_query', 0 );
+	remove_action( 'wp', __NAMESPACE__ . '\restore_after_media_list_wp', 0 );
+
+	if ( ! media_list_switch_state( 'query' ) ) {
+		return;
+	}
+
+	media_list_switch_state( 'query', false );
+	restore_current_blog();
+}
+
+/**
+ * Switches to the media site when the `upload.php` list-table main loop begins.
+ *
+ * Secondary `WP_Query` loops are ignored so nested or later queries do not double-switch
+ * or query the wrong site.
+ *
+ * @param WP_Query $query The query instance starting its loop.
+ */
+function switch_for_media_list_loop( $query ) {
+	if ( is_media_site() || ! is_upload_screen() ) {
+		return;
+	}
+
+	if ( ! ( $query instanceof WP_Query ) || ! $query->is_main_query() ) {
+		return;
+	}
+
+	if ( media_list_switch_state( 'loop' ) ) {
+		return;
+	}
+
+	media_list_switch_state( 'loop', true );
+	switch_to_media_site();
+}
+
+/**
+ * Restores the blog context when the `upload.php` list-table main loop ends.
+ *
+ * @param WP_Query $query The query instance ending its loop.
+ */
+function restore_after_media_list_loop( $query ) {
+	if ( ! ( $query instanceof WP_Query ) || ! $query->is_main_query() ) {
+		return;
+	}
+
+	if ( ! media_list_switch_state( 'loop' ) ) {
+		return;
+	}
+
+	media_list_switch_state( 'loop', false );
+	restore_current_blog();
+}
+
+/**
+ * Filters available attachment MIME types in `upload.php` list mode on non-media sites.
+ *
+ * Cached against the media site's `posts` `last_changed` value.
+ *
+ * @param string[]|null $mime_types Precomputed MIME types, or null to query core's default.
+ * @param string        $type       Post type name.
+ * @return string[]|null Available MIME types from the media site, or original value.
+ */
+function filter_pre_get_available_post_mime_types( $mime_types, $type ) {
+	if ( is_array( $mime_types ) || 'attachment' !== $type || is_media_site() || ! is_upload_screen() ) {
+		return $mime_types;
+	}
+
+	$fetch = static function () {
+		$last_changed = str_replace( ' ', ':', wp_cache_get_last_changed( 'posts' ) );
+		$cache_key    = 'media_library_available_mime_types:' . $last_changed;
+		$found        = false;
+		$cached       = wp_cache_get( $cache_key, CACHE_GROUP, false, $found );
+
+		if ( ! $found || ! is_array( $cached ) ) {
+			global $wpdb;
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches get_available_post_mime_types(); cached per media-site posts last_changed.
+			$cached = (array) $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT DISTINCT post_mime_type FROM {$wpdb->posts} WHERE post_type = %s AND post_mime_type != ''",
+					'attachment'
+				)
+			);
+
+			wp_cache_set( $cache_key, $cached, CACHE_GROUP );
+		}
+
+		return $cached;
+	};
+
+	if ( get_current_blog_id() === get_site_id() ) {
+		return $fetch();
+	}
+
+	return with_media_site( $fetch );
+}
+add_filter( 'pre_get_available_post_mime_types', __NAMESPACE__ . '\filter_pre_get_available_post_mime_types', 999, 2 );
+
+/**
+ * Filters the list-table months dropdown query for attachments on non-media sites.
+ *
+ * @param \stdClass[]|false $months    Precomputed months list, or false to run core's query.
+ * @param string            $post_type Post type name.
+ * @return \stdClass[]|false Media-site month objects, or original value.
+ */
+function filter_pre_months_dropdown_query( $months, $post_type ) {
+	if ( is_array( $months ) || 'attachment' !== $post_type || is_media_site() || ! is_upload_screen() ) {
+		return $months;
+	}
+
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Mirrors WP_List_Table::months_dropdown() read-only filter state.
+	$scope = ( isset( $_GET['post_status'] ) && 'trash' === $_GET['post_status'] ) ? 'trash' : 'active';
+
+	return get_media_site_attachment_months( $scope );
+}
+add_filter( 'pre_months_dropdown_query', __NAMESPACE__ . '\filter_pre_months_dropdown_query', 999, 2 );
+
+/**
+ * Removes delete, trash, and attach bulk actions on non-media sites' `upload.php` list screen.
+ *
+ * Core runs `upload.php` bulk actions on the local site, where media-site attachment IDs could
+ * target unrelated local posts; attachments may only be deleted on the media site.
+ *
+ * @param array $actions Bulk action labels keyed by action name.
+ * @return array Filtered bulk actions.
+ */
+function filter_bulk_actions_upload( array $actions ): array {
+	if ( is_media_site() ) {
+		return $actions;
+	}
+
+	unset( $actions['delete'], $actions['trash'], $actions['untrash'], $actions['attach'] );
+
+	return $actions;
+}
+add_filter( 'bulk_actions-upload', __NAMESPACE__ . '\filter_bulk_actions_upload' );
+
+/**
+ * Removes unsafe local-site row actions and inaccessible edit links on non-media sites' media list.
+ *
+ * @param string[] $actions Row action markup keyed by action name.
+ * @param WP_Post  $post    Attachment post object.
+ * @return string[] Filtered row actions.
+ */
+function filter_media_row_actions( array $actions, WP_Post $post ): array {
+	if ( is_media_site() ) {
+		return $actions;
+	}
+
+	unset( $actions['delete'], $actions['trash'], $actions['untrash'], $actions['attach'] );
+
+	if ( isset( $actions['edit'] ) && ! current_user_can_edit_on_media_site( (int) $post->ID ) ) {
+		unset( $actions['edit'] );
+	}
+
+	return $actions;
+}
+add_filter( 'media_row_actions', __NAMESPACE__ . '\filter_media_row_actions', 10, 2 );
 
 /**
  * Returns whether the current user can edit an attachment directly in the media site's admin.
@@ -271,28 +479,60 @@ add_filter( 'wp_prepare_attachment_for_js', __NAMESPACE__ . '\filter_wp_prepare_
  * Returns fresh `stdClass` objects on every call so callers like `wp_enqueue_media()`
  * that attach localized `text` properties cannot mutate cached entries.
  *
+ * @param string $scope Status scope: `all` (media modal), `active` (list table), or `trash` (list table trash).
  * @return \stdClass[] Array of objects with `year` and `month` properties.
  */
-function get_media_site_attachment_months(): array {
-	$fetch = static function () {
+function get_media_site_attachment_months( string $scope = 'all' ): array {
+	if ( ! in_array( $scope, [ 'all', 'active', 'trash' ], true ) ) {
+		$scope = 'all';
+	}
+
+	$fetch = static function () use ( $scope ) {
 		$last_changed = str_replace( ' ', ':', wp_cache_get_last_changed( 'posts' ) );
-		$cache_key    = 'media_library_months_with_files:' . $last_changed;
+		$cache_key    = 'media_library_months_with_files:' . $scope . ':' . $last_changed;
 		$found        = false;
 		$cached       = wp_cache_get( $cache_key, CACHE_GROUP, false, $found );
 
 		if ( ! $found || ! is_array( $cached ) ) {
 			global $wpdb;
 
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches wp_enqueue_media() month lookup; cached per media-site posts last_changed.
-			$rows = $wpdb->get_results(
-				$wpdb->prepare(
-					"SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month
-					FROM {$wpdb->posts}
-					WHERE post_type = %s
-					ORDER BY post_date DESC",
-					'attachment'
-				)
-			);
+			if ( 'active' === $scope ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches WP_List_Table::months_dropdown(); cached per media-site posts last_changed.
+				$rows = $wpdb->get_results(
+					$wpdb->prepare(
+						"SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month
+						FROM {$wpdb->posts}
+						WHERE post_type = %s
+						AND post_status != 'auto-draft'
+						AND post_status != 'trash'
+						ORDER BY post_date DESC",
+						'attachment'
+					)
+				);
+			} elseif ( 'trash' === $scope ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches WP_List_Table::months_dropdown() trash view; cached per media-site posts last_changed.
+				$rows = $wpdb->get_results(
+					$wpdb->prepare(
+						"SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month
+						FROM {$wpdb->posts}
+						WHERE post_type = %s
+						AND post_status = 'trash'
+						ORDER BY post_date DESC",
+						'attachment'
+					)
+				);
+			} else {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Matches wp_enqueue_media() month lookup; cached per media-site posts last_changed.
+				$rows = $wpdb->get_results(
+					$wpdb->prepare(
+						"SELECT DISTINCT YEAR( post_date ) AS year, MONTH( post_date ) AS month
+						FROM {$wpdb->posts}
+						WHERE post_type = %s
+						ORDER BY post_date DESC",
+						'attachment'
+					)
+				);
+			}
 
 			$cached = [];
 			foreach ( (array) $rows as $row ) {

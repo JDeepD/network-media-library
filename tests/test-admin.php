@@ -358,11 +358,11 @@ class Test_Admin extends Multisite_Test_Case {
 
 	/**
 	 * Enqueuing media populates months and playlist counts from the media site on content sites.
-	 *
-	 * @runInSeparateProcess
-	 * @preserveGlobalState disabled
 	 */
 	public function test_wp_enqueue_media_uses_media_site_months_and_playlist_counts() {
+		$previous_enqueued = $GLOBALS['wp_actions']['wp_enqueue_media'] ?? null;
+		unset( $GLOBALS['wp_actions']['wp_enqueue_media'] );
+
 		self::factory()->attachment->create_object(
 			[
 				'file'           => 'local-audio.mp3',
@@ -393,6 +393,12 @@ class Test_Admin extends Multisite_Test_Case {
 			remove_filter( 'media_library_show_audio_playlist', '__return_null' );
 			remove_filter( 'media_library_show_video_playlist', '__return_null' );
 			remove_filter( 'media_view_settings', $capture );
+			if ( null === $previous_enqueued ) {
+				unset( $GLOBALS['wp_actions']['wp_enqueue_media'] );
+			} else {
+				// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the wp_enqueue_media action count after testing.
+				$GLOBALS['wp_actions']['wp_enqueue_media'] = $previous_enqueued;
+			}
 		}
 
 		$this->assertIsArray( $captured );
@@ -659,6 +665,401 @@ class Test_Admin extends Multisite_Test_Case {
 		$this->assertSame( 175, $result['width'] );
 		$this->assertSame( [ 'thumbnail_size_w' ], $result['allowed']['media'] );
 		$this->assertSame( '', $result['notice'] );
+	}
+
+	/**
+	 * Media list mode queries and caches attachments on the media site without leaking posts_pre_query or polluting local cache.
+	 */
+	public function test_media_list_query_loads_media_site_attachments_and_caches_correctly() {
+		global $wpdb;
+
+		require_once ABSPATH . 'wp-admin/includes/post.php';
+
+		$local_post_id = self::factory()->post->create(
+			[
+				'post_title'  => 'Local Collision Post',
+				'post_status' => 'publish',
+			]
+		);
+		self::factory()->attachment->create_object(
+			[
+				'file'           => 'local-only.pdf',
+				'post_mime_type' => 'application/pdf',
+				'post_title'     => 'Local Only Attachment',
+			]
+		);
+		$media_attachment_id = $this->create_media_attachment(
+			[
+				'file'           => 'media-one.jpg',
+				'post_mime_type' => 'image/jpeg',
+				'post_title'     => 'Media Attachment One',
+			]
+		);
+
+		$state = $this->save_query_globals();
+		set_current_screen( 'upload' );
+
+		try {
+			$wpdb->last_error = '';
+
+			list( , $avail_post_mime_types ) = wp_edit_attachments_query( [] );
+
+			$this->assertSame( '', $wpdb->last_error );
+			$this->assertFalse( ms_is_switched() );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+			$this->assertSame( [ $media_attachment_id ], wp_list_pluck( $GLOBALS['wp_query']->posts, 'ID' ) );
+			$this->assertSame( 'Media Attachment One', $GLOBALS['wp_query']->posts[0]->post_title );
+			$this->assertSame( [ 'image/jpeg' ], $avail_post_mime_types );
+			$this->assertSame( 'Local Collision Post', get_post( $local_post_id )->post_title );
+
+			// Repeating the query hits the media site's post-queries and MIME-type caches with zero DB queries.
+			$queries_before = $wpdb->num_queries;
+			wp_edit_attachments_query( [] );
+			$this->assertSame( $queries_before, $wpdb->num_queries );
+
+			// Adding a new attachment on the media site must invalidate the media list query cache.
+			$second_media_id = $this->create_media_attachment(
+				[
+					'file'           => 'media-two.png',
+					'post_mime_type' => 'image/png',
+					'post_title'     => 'Media Attachment Two',
+				]
+			);
+
+			wp_edit_attachments_query( [] );
+			$found_ids = wp_list_pluck( $GLOBALS['wp_query']->posts, 'ID' );
+			sort( $found_ids );
+			$expected_ids = [ $media_attachment_id, $second_media_id ];
+			sort( $expected_ids );
+			$this->assertSame( $expected_ids, $found_ids );
+
+			// A later WP_Query inside another caller's switch must not be restored by a leaked hook.
+			switch_to_blog( $this->media_site_id );
+			try {
+				new \WP_Query( [ 'post_type' => 'post' ] );
+				$this->assertSame( $this->media_site_id, get_current_blog_id() );
+			} finally {
+				if ( ms_is_switched() ) {
+					restore_current_blog();
+				}
+			}
+		} finally {
+			$this->restore_query_globals( $state );
+		}
+	}
+
+	/**
+	 * Duplicate parse_request firings on the upload screen do not push unmatched site switches.
+	 */
+	public function test_media_list_duplicate_parse_request_stays_balanced() {
+		require_once ABSPATH . 'wp-admin/includes/post.php';
+
+		$state = $this->save_query_globals();
+		set_current_screen( 'upload' );
+
+		try {
+			do_action( 'parse_request', $GLOBALS['wp'] );
+			$depth_after_first = count( $GLOBALS['_wp_switched_stack'] );
+
+			do_action( 'parse_request', $GLOBALS['wp'] );
+			$this->assertSame( $depth_after_first, count( $GLOBALS['_wp_switched_stack'] ) );
+
+			apply_filters( 'pre_handle_404', false, $GLOBALS['wp_query'] );
+			do_action( 'wp', $GLOBALS['wp'] );
+
+			$this->assertFalse( ms_is_switched() );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+		} finally {
+			$this->restore_query_globals( $state );
+		}
+	}
+
+	/**
+	 * The media list main loop switches to the media site, ignores nested/later loops, and restores on loop_end.
+	 */
+	public function test_media_list_loop_switches_and_restores_without_affecting_secondary_loops() {
+		require_once ABSPATH . 'wp-admin/includes/post.php';
+
+		$this->create_media_attachment( [ 'post_title' => 'First Media' ] );
+		$this->create_media_attachment( [ 'post_title' => 'Second Media' ] );
+		self::factory()->post->create( [ 'post_title' => 'Local Post' ] );
+
+		$state = $this->save_query_globals();
+		set_current_screen( 'upload' );
+
+		try {
+			wp_edit_attachments_query( [] );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+
+			$seen_blogs  = [];
+			$seen_titles = [];
+
+			while ( have_posts() ) {
+				the_post();
+				$seen_blogs[]  = get_current_blog_id();
+				$seen_titles[] = get_the_title();
+
+				// A secondary loop inside the main loop must neither double-switch nor restore early.
+				$nested = new \WP_Query(
+					[
+						'post_type'      => 'attachment',
+						'post_status'    => 'inherit',
+						'posts_per_page' => 1,
+					]
+				);
+				while ( $nested->have_posts() ) {
+					$nested->the_post();
+					$this->assertSame( $this->media_site_id, get_current_blog_id() );
+				}
+				wp_reset_postdata();
+
+				$this->assertSame( $this->media_site_id, get_current_blog_id() );
+			}
+
+			$this->assertSame( [ $this->media_site_id, $this->media_site_id ], $seen_blogs );
+			$this->assertCount( 2, $seen_titles );
+			$this->assertFalse( ms_is_switched() );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+
+			// A secondary loop after the main loop stays on the content site.
+			$after = new \WP_Query( [ 'post_type' => 'post' ] );
+			while ( $after->have_posts() ) {
+				$after->the_post();
+				$this->assertSame( $this->content_site_id, get_current_blog_id() );
+			}
+			wp_reset_postdata();
+		} finally {
+			$this->restore_query_globals( $state );
+		}
+	}
+
+	/**
+	 * An empty media list loop firing loop_no_results repeatedly leaves the switch stack balanced.
+	 */
+	public function test_media_list_empty_loop_stays_balanced() {
+		require_once ABSPATH . 'wp-admin/includes/post.php';
+
+		$state = $this->save_query_globals();
+		set_current_screen( 'upload' );
+
+		try {
+			wp_edit_attachments_query( [] );
+
+			$this->assertFalse( have_posts() );
+			$this->assertFalse( have_posts() );
+			$this->assertFalse( ms_is_switched() );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+		} finally {
+			$this->restore_query_globals( $state );
+		}
+	}
+
+	/**
+	 * List-mode dropdown months come from the media site and unsafe local-site row/bulk actions are removed.
+	 */
+	public function test_media_list_table_hides_unsafe_actions_and_uses_media_site_months() {
+		global $wpdb;
+
+		self::factory()->attachment->create_object(
+			[
+				'file'           => 'local-2020.jpg',
+				'post_mime_type' => 'image/jpeg',
+				'post_date'      => '2020-01-15 00:00:00',
+			]
+		);
+		$attachment_id = $this->create_media_attachment(
+			[
+				'file'      => 'active-2024.jpg',
+				'post_date' => '2024-06-10 00:00:00',
+			]
+		);
+		$this->create_media_attachment(
+			[
+				'file'        => 'trashed-2023.jpg',
+				'post_date'   => '2023-02-10 00:00:00',
+				'post_status' => 'trash',
+			]
+		);
+
+		$state = $this->save_query_globals();
+		set_current_screen( 'upload' );
+
+		$subsite_editor = self::factory()->user->create( [ 'role' => 'editor' ] );
+		$super_admin    = self::factory()->user->create( [ 'role' => 'administrator' ] );
+		grant_super_admin( $super_admin );
+
+		try {
+			$months = apply_filters( 'pre_months_dropdown_query', false, 'attachment' );
+			$this->assertIsArray( $months );
+			$this->assertCount( 1, $months );
+			$this->assertSame( 2024, (int) $months[0]->year );
+			$this->assertSame( 6, (int) $months[0]->month );
+
+			$queries_before = $wpdb->num_queries;
+			$cached         = apply_filters( 'pre_months_dropdown_query', false, 'attachment' );
+			$this->assertCount( 1, $cached );
+			$this->assertSame( $queries_before, $wpdb->num_queries );
+
+			// Non-attachment post types are left alone.
+			$this->assertFalse( apply_filters( 'pre_months_dropdown_query', false, 'post' ) );
+
+			$bulk = apply_filters(
+				'bulk_actions-upload', // phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core screen bulk-actions filter.
+				[
+					'delete' => 'Delete permanently',
+					'trash'  => 'Move to Trash',
+					'attach' => 'Attach',
+					'custom' => 'Custom action',
+				]
+			);
+			$this->assertSame( [ 'custom' => 'Custom action' ], $bulk );
+
+			switch_to_blog( $this->media_site_id );
+			try {
+				$attachment = get_post( $attachment_id );
+			} finally {
+				restore_current_blog();
+			}
+
+			$raw_actions = [
+				'edit'     => '<a href="#">Edit</a>',
+				'delete'   => '<a href="#">Delete</a>',
+				'trash'    => '<a href="#">Trash</a>',
+				'untrash'  => '<a href="#">Restore</a>',
+				'attach'   => '<a href="#">Attach</a>',
+				'view'     => '<a href="#">View</a>',
+				'copy'     => '<button>Copy</button>',
+				'download' => '<a href="#">Download</a>',
+			];
+
+			wp_set_current_user( $subsite_editor );
+			$editor_actions = apply_filters( 'media_row_actions', $raw_actions, $attachment, true );
+			$this->assertSame( [ 'view', 'copy', 'download' ], array_keys( $editor_actions ) );
+
+			wp_set_current_user( $super_admin );
+			$super_actions = apply_filters( 'media_row_actions', $raw_actions, $attachment, true );
+			$this->assertSame( [ 'edit', 'view', 'copy', 'download' ], array_keys( $super_actions ) );
+		} finally {
+			revoke_super_admin( $super_admin );
+			$this->restore_query_globals( $state );
+		}
+	}
+
+	/**
+	 * Media list hooks do nothing on other screens or on the media site itself.
+	 */
+	public function test_media_list_is_unchanged_on_other_screens_and_media_site() {
+		$state = $this->save_query_globals();
+
+		try {
+			set_current_screen( 'edit' );
+			do_action( 'parse_request', $GLOBALS['wp'] );
+			$this->assertFalse( ms_is_switched() );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+
+			set_current_screen( 'upload' );
+			$result = $this->as_media_site_request(
+				static function () {
+					do_action( 'parse_request', $GLOBALS['wp'] );
+					return [
+						'switched' => ms_is_switched(),
+						'months'   => apply_filters( 'pre_months_dropdown_query', false, 'attachment' ),
+						'bulk'     => apply_filters(
+							'bulk_actions-upload', // phpcs:ignore WordPress.NamingConventions.ValidHookName.UseUnderscores -- Core screen bulk-actions filter.
+							[ 'delete' => 'Delete permanently' ]
+						),
+					];
+				}
+			);
+
+			$this->assertFalse( $result['switched'] );
+			$this->assertFalse( $result['months'] );
+			$this->assertSame( [ 'delete' => 'Delete permanently' ], $result['bulk'] );
+		} finally {
+			$this->restore_query_globals( $state );
+		}
+	}
+
+	/**
+	 * Rendering WP_Media_List_Table end-to-end outputs media-site rows and restores the blog context.
+	 */
+	public function test_media_list_table_prepare_and_display_rows_end_to_end() {
+		require_once ABSPATH . 'wp-admin/includes/class-wp-list-table.php';
+		require_once ABSPATH . 'wp-admin/includes/class-wp-media-list-table.php';
+		require_once ABSPATH . 'wp-admin/includes/post.php';
+		require_once ABSPATH . 'wp-admin/includes/template.php';
+
+		$editor_id = self::factory()->user->create( [ 'role' => 'editor' ] );
+		wp_set_current_user( $editor_id );
+
+		$attachment_id = $this->create_media_attachment(
+			[
+				'file'           => '2024/06/shared-banner.jpg',
+				'post_mime_type' => 'image/jpeg',
+				'post_title'     => 'Shared Banner',
+				'post_date'      => '2024-06-15 12:00:00',
+			]
+		);
+
+		$state          = $this->save_query_globals();
+		$previous_mode  = $GLOBALS['mode'] ?? null;
+		$previous_types = $GLOBALS['post_mime_types'] ?? null;
+		$previous_avail = $GLOBALS['avail_post_mime_types'] ?? null;
+		set_current_screen( 'upload' );
+
+		try {
+			$table = new \WP_Media_List_Table( [ 'screen' => get_current_screen() ] );
+			$table->prepare_items();
+
+			$this->assertFalse( ms_is_switched() );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+
+			ob_start();
+			$table->display_rows();
+			$rows_html = ob_get_clean();
+
+			$this->assertFalse( ms_is_switched() );
+			$this->assertSame( $this->content_site_id, get_current_blog_id() );
+			$this->assertStringContainsString( 'post-' . $attachment_id, $rows_html );
+			$this->assertStringContainsString( 'Shared Banner', $rows_html );
+			$this->assertStringContainsString( 'shared-banner.jpg', $rows_html );
+			$this->assertStringNotContainsString( 'action=delete', $rows_html );
+		} finally {
+			// phpcs:disable WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore list-table globals.
+			$GLOBALS['mode']                  = $previous_mode;
+			$GLOBALS['post_mime_types']       = $previous_types;
+			$GLOBALS['avail_post_mime_types'] = $previous_avail;
+			// phpcs:enable WordPress.WP.GlobalVariablesOverride.Prohibited
+			$this->restore_query_globals( $state );
+		}
+	}
+
+	/**
+	 * Captures global screen and query variables modified by media list tests.
+	 *
+	 * @return array Saved global state.
+	 */
+	private function save_query_globals() {
+		return [
+			'current_screen' => $GLOBALS['current_screen'] ?? null,
+			'wp'             => $GLOBALS['wp'] ?? null,
+			'wp_query'       => $GLOBALS['wp_query'] ?? null,
+			'wp_the_query'   => $GLOBALS['wp_the_query'] ?? null,
+			'post'           => $GLOBALS['post'] ?? null,
+			'posts'          => $GLOBALS['posts'] ?? null,
+		];
+	}
+
+	/**
+	 * Restores global screen and query variables captured by save_query_globals().
+	 *
+	 * @param array $state Previously captured globals.
+	 */
+	private function restore_query_globals( array $state ) {
+		foreach ( $state as $key => $value ) {
+			// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore test globals after simulating upload.php.
+			$GLOBALS[ $key ] = $value;
+		}
 	}
 
 	/**
