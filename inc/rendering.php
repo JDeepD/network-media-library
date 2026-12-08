@@ -515,12 +515,24 @@ function prime_post_thumbnail_caches( $posts ) {
 /**
  * Filters the default gallery shortcode output so it shows media from the network media library site.
  *
- * @param string $output   The gallery output.
- * @param array  $attr     Attributes of the gallery shortcode.
- * @param int    $instance Unique numeric ID of this gallery shortcode instance.
+ * A gallery that lists its attachments renders on the local site when the `network-media-library/is_media_site_attachment`
+ * filter marks every listed attachment as local. Otherwise the whole gallery renders on the media site, so a gallery
+ * can't mix local and media site attachments.
+ *
+ * @param string       $output   The gallery output.
+ * @param array|string $attr     Attributes of the gallery shortcode. WordPress 5.5 passes an empty string when there are none.
+ * @param int          $instance Unique numeric ID of this gallery shortcode instance.
  * @return string The gallery output.
  */
-function filter_post_gallery( string $output, array $attr, int $instance ): string { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Preserve the filter callback signature.
+function filter_post_gallery( string $output, $attr, int $instance ): string { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Preserve the filter callback signature.
+	if ( is_array( $attr ) && ! empty( $attr['include'] ) ) {
+		$attachment_ids = array_filter( wp_parse_id_list( $attr['include'] ), __NAMESPACE__ . '\is_media_site_attachment' );
+
+		if ( ! $attachment_ids ) {
+			return $output;
+		}
+	}
+
 	remove_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0 );
 
 	try {
@@ -673,7 +685,8 @@ function filter_get_custom_logo( $html, $blog_id ) {
 	$callback = static function () use ( $html, $blog_id ) {
 		$custom_logo_id = (int) get_theme_mod( 'custom_logo' );
 
-		if ( ! should_switch_for_attachment( $custom_logo_id ) || ! attachment_is_image( $custom_logo_id ) ) {
+		// This checks the site whose logo it is, so it also works when a media site request renders another site's logo.
+		if ( get_site_id() === get_current_blog_id() || ! is_media_site_attachment( $custom_logo_id ) || ! attachment_is_image( $custom_logo_id ) ) {
 			return $html;
 		}
 

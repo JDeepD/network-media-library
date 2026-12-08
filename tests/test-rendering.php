@@ -78,6 +78,33 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * A gallery of attachments the site marks as local is rendered from the local site.
+	 */
+	public function test_post_gallery_renders_local_attachments_locally() {
+		list( $media_id )             = $this->create_media_image();
+		list( $local_id, $local_url ) = $this->create_local_image( $media_id );
+		$filter                       = static function ( $is_media, $attachment_id ) use ( $local_id ) {
+			return $local_id === $attachment_id ? false : $is_media;
+		};
+		$switches                     = new \MockAction();
+
+		add_filter( 'network-media-library/is_media_site_attachment', $filter, 10, 2 );
+		add_action( 'switch_blog', [ $switches, 'action' ] );
+		$gallery = gallery_shortcode(
+			[
+				'ids'  => (string) $local_id,
+				'link' => 'file',
+				'size' => 'full',
+			]
+		);
+		remove_action( 'switch_blog', [ $switches, 'action' ] );
+		remove_filter( 'network-media-library/is_media_site_attachment', $filter, 10 );
+
+		$this->assertStringContainsString( 'src="' . esc_url( $local_url ) . '"', $gallery );
+		$this->assertSame( 0, $switches->get_call_count() );
+	}
+
+	/**
 	 * Returns the content hooks on which core filters img tags.
 	 *
 	 * @return array[] Hook names.
@@ -880,6 +907,25 @@ class Test_Rendering extends Multisite_Test_Case {
 		$this->assertStringContainsString( 'class="custom-logo"', $html );
 		$this->assertStringContainsString( 'alt="Network logo"', $html );
 		$this->assertStringNotContainsString( 'loading=', $html );
+	}
+
+	/**
+	 * A content site's custom logo renders from the media site when a media site request asks for it.
+	 */
+	public function test_custom_logo_of_a_content_site_from_a_media_site_request() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$content_site_id             = $this->content_site_id;
+
+		set_theme_mod( 'custom_logo', $attachment_id );
+
+		$html = $this->on_media_site_request(
+			static function () use ( $content_site_id ) {
+				return get_custom_logo( $content_site_id );
+			}
+		);
+
+		$this->assertStringContainsString( 'src="' . esc_url( $url ) . '"', $html );
+		$this->assertStringContainsString( '<a href="' . esc_url( get_home_url( $content_site_id, '/' ) ) . '"', $html );
 	}
 
 	/**
