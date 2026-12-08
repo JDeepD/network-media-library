@@ -344,6 +344,103 @@ class Test_Rendering extends Multisite_Test_Case {
 	}
 
 	/**
+	 * Media site images get their attributes before core's content tag filter at the priority WordPress 5.5 used.
+	 *
+	 * WordPress 5.5 hooked wp_filter_content_tags() to the_content at priority 10, after wpautop() and the other
+	 * callbacks at 10. Core only adds loading attributes to images that have a width and height.
+	 */
+	public function test_content_images_get_attributes_before_core_at_an_older_priority() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$seen                        = [];
+		$tag_filter                  = static function ( $image ) use ( &$seen ) {
+			$seen[] = $image;
+
+			return $image;
+		};
+
+		remove_filter( 'the_content', 'wp_filter_content_tags', 12 );
+		add_filter( 'the_content', 'wp_filter_content_tags', 10 );
+		add_filter( 'wp_content_img_tag', $tag_filter );
+		$html = apply_filters( 'the_content', '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />' );
+
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
+		$this->assertStringContainsString( 'srcset="', $html );
+		$this->assertStringContainsString( 'loading="lazy"', $html, 'Core adds loading attributes after the media site attributes.' );
+		$this->assertCount( 1, $seen );
+		$this->assertStringContainsString( 'srcset="', $seen[0], 'wp_content_img_tag sees the media site attributes.' );
+	}
+
+	/**
+	 * When core's content tag filter moves to a later priority, media site images get their attributes right before it.
+	 */
+	public function test_content_images_get_attributes_before_core_at_a_later_priority() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$image                       = '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />';
+		$insert                      = static function ( $content ) use ( $image ) {
+			return $content . $image;
+		};
+
+		remove_filter( 'the_content', 'wp_filter_content_tags', 12 );
+		add_filter( 'the_content', 'wp_filter_content_tags', 20 );
+		add_filter( 'the_content', $insert, 15 );
+		$html = apply_filters( 'the_content', '<p>Text.</p>' );
+
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
+		$this->assertStringContainsString( 'srcset="', $html );
+		$this->assertStringContainsString( 'loading="lazy"', $html );
+	}
+
+	/**
+	 * An image that a callback adds just before core's content tag filter gets media site attributes.
+	 */
+	public function test_content_image_added_just_before_core_gets_attributes() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$image                       = '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />';
+		$insert                      = static function ( $content ) use ( $image ) {
+			return $content . $image;
+		};
+
+		add_filter( 'the_content', $insert, 11 );
+		$html = apply_filters( 'the_content', '<p>Text.</p>' );
+
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
+		$this->assertStringContainsString( 'srcset="', $html );
+	}
+
+	/**
+	 * Core matches the image class without regard to case, so the plugin does too.
+	 */
+	public function test_content_image_class_in_upper_case_gets_attributes() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+
+		$html = apply_filters( 'the_content', '<img src="' . esc_url( $url ) . '" alt="" class="WP-IMAGE-' . $attachment_id . '" />' );
+
+		$this->assertStringContainsString( 'width="640" height="480"', $html );
+		$this->assertStringContainsString( 'srcset="', $html );
+	}
+
+	/**
+	 * Removing core's content tag filter while the content is filtered skips media site image attributes.
+	 */
+	public function test_removing_core_content_tags_filter_during_the_hook_skips_media_images() {
+		list( $attachment_id, $url ) = $this->create_media_image();
+		$switches                    = new \MockAction();
+		$remove                      = static function ( $content ) {
+			remove_filter( 'the_content', 'wp_filter_content_tags', 12 );
+
+			return $content;
+		};
+
+		add_filter( 'the_content', $remove, 5 );
+		add_action( 'switch_blog', [ $switches, 'action' ] );
+		$html = apply_filters( 'the_content', '<img src="' . esc_url( $url ) . '" alt="" class="wp-image-' . $attachment_id . '" />' );
+		remove_action( 'switch_blog', [ $switches, 'action' ] );
+
+		$this->assertStringNotContainsString( 'srcset=', $html );
+		$this->assertSame( 0, $switches->get_call_count() );
+	}
+
+	/**
 	 * Themes that call wp_filter_content_tags() directly can add media site image attributes first.
 	 */
 	public function test_add_media_image_attributes_for_direct_content_tag_filtering() {

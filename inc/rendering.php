@@ -557,7 +557,7 @@ add_filter( 'post_gallery', __NAMESPACE__ . '\filter_post_gallery', 0, 3 );
  * image on the current site, in document order. Images that the `network-media-library/is_media_site_attachment`
  * filter marks as local are left to core.
  *
- * The plugin runs this on the content hooks just before core's filter. Code that calls `wp_filter_content_tags()`
+ * The plugin runs this on the content hooks right before core's filter. Code that calls `wp_filter_content_tags()`
  * directly can call this first, with the same context.
  *
  * @param string      $content The HTML content.
@@ -569,7 +569,7 @@ function add_media_image_attributes( $content, $context = null ) {
 		$context = current_filter();
 	}
 
-	if ( is_media_site() || get_site_id() === get_current_blog_id() || ! is_string( $content ) || false === strpos( $content, 'wp-image-' ) || ! preg_match_all( '/<img\s[^>]+>/', $content, $matches ) ) {
+	if ( is_media_site() || get_site_id() === get_current_blog_id() || ! is_string( $content ) || false === stripos( $content, 'wp-image-' ) || ! preg_match_all( '/<img\s[^>]+>/', $content, $matches ) ) {
 		return $content;
 	}
 
@@ -627,10 +627,10 @@ function add_media_image_attributes( $content, $context = null ) {
 }
 
 /**
- * Adds attributes to media site images in content just before core's `wp_filter_content_tags()` filters it.
+ * Adds attributes to media site images in content right before core's `wp_filter_content_tags()` filters it.
  *
- * This runs at priority 11, before core's filter at 12, and only while core's filter is hooked on the same hook. So
- * removing core's filter, as `wp_trim_excerpt()` does while it builds an excerpt, turns this off too.
+ * `position_content_media_images()` hooks this right before core's filter. It does nothing once core's filter is no
+ * longer hooked, for example when a callback removed it while the content was being filtered.
  *
  * @param string $content The content.
  * @return string The content with the attributes added to media site images.
@@ -644,8 +644,51 @@ function filter_content_media_images( $content ) {
 
 	return add_media_image_attributes( $content, $hook );
 }
+
+/**
+ * Hooks `filter_content_media_images()` right before core's `wp_filter_content_tags()` when a content hook runs.
+ *
+ * Core hooked `wp_filter_content_tags()` to `the_content` at priority 10 in WordPress 5.5, after the other callbacks
+ * at 10, and at 12 from WordPress 6.0, and sites can move or remove it. This runs first on each content hook and puts
+ * the plugin's callback right before core's, at the same priority, so it sees the content that core sees and core
+ * adds loading attributes after it. When core's filter isn't hooked, the plugin's callback is removed, as
+ * `wp_trim_excerpt()` does with core's while it builds an excerpt.
+ *
+ * @param string $content The content.
+ * @return string The unchanged content.
+ */
+function position_content_media_images( $content ) {
+	global $wp_filter;
+
+	$hook_name = current_filter();
+	$callback  = __NAMESPACE__ . '\filter_content_media_images';
+	$priority  = has_filter( $hook_name, 'wp_filter_content_tags' );
+	$current   = has_filter( $hook_name, $callback );
+
+	if ( false !== $current && $current !== $priority ) {
+		remove_filter( $hook_name, $callback, $current );
+	}
+
+	if ( false === $priority ) {
+		return $content;
+	}
+
+	// WP_Hook runs the callbacks of a priority in the order of this list, and reads it when it reaches the priority.
+	$callbacks = $wp_filter[ $hook_name ]->callbacks[ $priority ];
+	unset( $callbacks[ $callback ] );
+	$position = (int) array_search( 'wp_filter_content_tags', array_keys( $callbacks ), true );
+
+	$wp_filter[ $hook_name ]->callbacks[ $priority ] = array_slice( $callbacks, 0, $position, true ) + [
+		$callback => [
+			'function'      => $callback,
+			'accepted_args' => 1,
+		],
+	] + array_slice( $callbacks, $position, null, true );
+
+	return $content;
+}
 foreach ( [ 'the_content', 'the_excerpt', 'widget_text_content', 'widget_block_content' ] as $content_hook ) {
-	add_filter( $content_hook, __NAMESPACE__ . '\filter_content_media_images', 11 );
+	add_filter( $content_hook, __NAMESPACE__ . '\position_content_media_images', PHP_INT_MIN );
 }
 unset( $content_hook );
 
