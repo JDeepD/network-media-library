@@ -9,86 +9,340 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+use WP_Error;
+use WP_Post;
+use WP_REST_Posts_Controller;
 use WP_REST_Request;
+use WP_REST_Response;
 use WP_REST_Server;
 
 /**
- * Filters the pre-dispatch value of REST API requests in order to switch to the network media library site when querying media.
+ * Gets the media REST route prefixes.
  *
- * @param mixed           $result  Response to replace the requested version with. Can be anything
- *                                 a normal endpoint can return, or null to not hijack the request.
- * @param WP_REST_Server  $server  Server instance.
- * @param WP_REST_Request $request Request used to generate the response.
- * @return mixed The pre-dispatch result.
+ * @return string[] Literal route prefixes.
  */
-function filter_rest_pre_dispatch( $result, WP_REST_Server $server, WP_REST_Request $request ) {
-	if ( ! defined( 'REST_REQUEST' ) || ! REST_REQUEST ) {
-		return $result;
-	}
-
-	if ( is_media_site() ) {
-		return $result;
-	}
-
+function get_media_rest_routes(): array {
 	/**
 	 * Filters the REST route prefixes that switch to the media site.
 	 *
-	 * @param string[] $media_routes Prefixes matched against the requested route.
+	 * Each prefix matches a registered route or its descendants at a slash
+	 * boundary. Use literal paths without regex syntax. Case and trailing
+	 * slashes are ignored.
+	 *
+	 * @param string[] $media_routes Media REST route prefixes.
 	 */
-	$media_routes = apply_filters( 'network-media-library/rest_routes', [ '/wp/v2/media', '/regenerate-thumbnails/' ] );
+	return apply_filters( 'network-media-library/rest_routes', [ '/wp/v2/media', '/regenerate-thumbnails/' ] );
+}
 
-	foreach ( $media_routes as $route ) {
-		if ( 0 === strpos( $request->get_route(), $route ) ) {
-			$request->set_param( 'post', null );
-			switch_to_media_site();
-			break;
+/**
+ * Checks whether a route is covered by the media REST prefixes.
+ *
+ * @param string   $route        A registered or requested route.
+ * @param string[] $media_routes Literal route prefixes.
+ * @return bool Whether the route is in the media library.
+ */
+function matches_media_rest_route( string $route, array $media_routes ): bool {
+	foreach ( $media_routes as $prefix ) {
+		$prefix = rtrim( $prefix, '/' );
+
+		if ( '' !== $prefix && ( 0 === strcasecmp( $route, $prefix ) || 0 === stripos( $route, $prefix . '/' ) ) ) {
+			return true;
 		}
+	}
+
+	return false;
+}
+
+/**
+ * Clears the content site's parent post before WordPress validates media requests.
+ *
+ * @param mixed           $result  Pre-calculated dispatch result, if any.
+ * @param WP_REST_Server  $server  REST server.
+ * @param WP_REST_Request $request REST request.
+ * @return mixed The pre-calculated dispatch result.
+ */
+function clear_rest_media_parent( $result, WP_REST_Server $server, WP_REST_Request $request ) {
+	if ( null === $result && isset( $request['post'] ) && ! is_media_site()
+		&& matches_media_rest_route( $request->get_route(), get_media_rest_routes() ) ) {
+		unset( $request['post'] );
 	}
 
 	return $result;
 }
-add_filter( 'rest_pre_dispatch', __NAMESPACE__ . '\filter_rest_pre_dispatch', 0, 3 );
+add_filter( 'rest_pre_dispatch', __NAMESPACE__ . '\clear_rest_media_parent', 0, 3 );
 
 /**
- * Filter REST API responses for post saves which include featured_media
- * field and force the post meta update even if the id doesn't exist on the
- * current site.
+ * Wraps a media callback in the media site's context.
  *
- * @param \WP_HTTP_Response|\WP_Error $response REST response.
- * @param array                       $handler  Route handler.
- * @param WP_REST_Request             $request  REST request.
- *
- * @return \WP_HTTP_Response|\WP_Error
- *
- * @wp-hook rest_request_after_callbacks
+ * @param callable $callback     Endpoint, permission, or parameter callback.
+ * @param bool     $clear_parent Whether to remove the content site's parent post.
+ * @return callable Scoped callback.
  */
-function filter_rest_request_after_callbacks( $response, array $handler, WP_REST_Request $request ) {
-	if ( is_media_site() ) {
-		return $response;
-	}
-
-	$featured_image = (int) $request['featured_media'] ?? null;
-
-	if ( $featured_image ) {
-		$attachment = with_media_site(
-			static function () use ( $featured_image ) {
-				return get_post( $featured_image );
-			}
-		);
-
-		$post_id = (int) $request['id'] ?? null;
-
-		if ( $attachment ) {
-			update_post_meta( $post_id, '_thumbnail_id', $featured_image );
-		} else {
-			delete_post_meta( $post_id, '_thumbnail_id' );
+function wrap_rest_media_callback( callable $callback, bool $clear_parent ): callable {
+	return static function ( ...$args ) use ( $callback, $clear_parent ) {
+		if ( $clear_parent ) {
+			// Batch handlers receive a different request object than pre-dispatch.
+			unset( $args[0]['post'] );
 		}
 
-		$data                   = $response->get_data();
-		$data['featured_media'] = $featured_image;
-		$response->set_data( $data );
+		return with_media_site(
+			static function () use ( $callback, $args ) {
+				return $callback( ...$args );
+			}
+		);
+	};
+}
+
+/**
+ * Runs media endpoint callbacks and permission checks in the media library.
+ *
+ * A dispatch can return before invoking any callback. Scoping each switch to
+ * the callable also covers batch requests and the Allow header's permission checks.
+ *
+ * @param array $endpoints Registered REST routes and handlers.
+ * @return array REST routes with scoped media callbacks.
+ */
+function filter_rest_media_endpoints( array $endpoints ): array {
+	if ( is_media_site() ) {
+		return $endpoints;
+	}
+
+	$media_routes = get_media_rest_routes();
+
+	foreach ( $endpoints as $route => $handlers ) {
+		if ( ! matches_media_rest_route( $route, $media_routes ) ) {
+			continue;
+		}
+
+		if ( isset( $handlers['callback'] ) ) {
+			$handlers = [ $handlers ];
+		}
+
+		foreach ( $handlers as $index => $handler ) {
+			if ( ! is_numeric( $index ) ) {
+				continue;
+			}
+
+			foreach ( [ 'permission_callback', 'callback' ] as $key ) {
+				if ( is_callable( $handler[ $key ] ?? null ) ) {
+					$handlers[ $index ][ $key ] = wrap_rest_media_callback( $handler[ $key ], true );
+				}
+			}
+
+			foreach ( $handler['args'] ?? [] as $param => $options ) {
+				foreach ( [ 'validate_callback', 'sanitize_callback' ] as $key ) {
+					$callback = $options[ $key ] ?? null;
+
+					// Core's schema validation and sanitization do not require site data.
+					if ( is_callable( $callback ) && ! in_array( $callback, [ 'rest_validate_request_arg', 'rest_sanitize_request_arg' ], true ) ) {
+						$handlers[ $index ]['args'][ $param ][ $key ] = wrap_rest_media_callback( $callback, false );
+					}
+				}
+			}
+		}
+
+		$endpoints[ $route ] = $handlers;
+	}
+
+	return $endpoints;
+}
+add_filter( 'rest_endpoints', __NAMESPACE__ . '\filter_rest_media_endpoints', PHP_INT_MAX );
+
+/**
+ * Identifies the registered post type for a post controller.
+ *
+ * @param WP_REST_Posts_Controller $controller REST post controller.
+ * @return string Post type name, or an empty string if the controller is unregistered.
+ */
+function get_rest_controller_post_type( WP_REST_Posts_Controller $controller ): string {
+	foreach ( get_post_types( [ 'show_in_rest' => true ], 'objects' ) as $post_type ) {
+		if ( $controller === $post_type->get_rest_controller() ) {
+			return $post_type->name;
+		}
+	}
+
+	return '';
+}
+
+/**
+ * Saves shared featured media when a REST post write completes.
+ *
+ * WordPress's thumbnail handler looks up attachments locally. Validate the
+ * image in the media library and let WordPress complete the post write before
+ * setting the thumbnail. The controller can then prepare its response normally.
+ *
+ * @param mixed           $result  Pre-calculated dispatch result, if any.
+ * @param WP_REST_Request $request REST request.
+ * @param string          $route   Matched route pattern.
+ * @param array           $handler Matched route handler.
+ * @return mixed REST response, error, or the original dispatch result.
+ */
+function dispatch_rest_post_with_featured_media( $result, WP_REST_Request $request, string $route, array $handler ) {
+	if ( null !== $result || ! isset( $request['featured_media'], $handler['args']['featured_media'] ) || is_media_site() || get_current_blog_id() === get_site_id() ) {
+		return $result;
+	}
+
+	$callback = $handler['callback'];
+	if ( ! is_array( $callback ) || ! $callback[0] instanceof WP_REST_Posts_Controller
+		|| ! in_array( $callback[1], [ 'create_item', 'update_item' ], true ) ) {
+		return $result;
+	}
+
+	$post_type = get_rest_controller_post_type( $callback[0] );
+	if ( ! $post_type ) {
+		return $result;
+	}
+
+	$featured_media = (int) $request['featured_media'];
+
+	if ( $featured_media && ! with_media_site(
+		static function () use ( $featured_media ) {
+			return $featured_media > 0 && 'attachment' === get_post_type( $featured_media )
+				&& wp_get_attachment_image( $featured_media, 'thumbnail' );
+		}
+	) ) {
+		return new WP_Error( 'rest_invalid_featured_media', __( 'Invalid featured media ID.' ), [ 'status' => 400 ] );
+	}
+
+	$save_hook_ran  = false;
+	$save_thumbnail = static function ( WP_Post $post, WP_REST_Request $saved_request ) use ( $request, $featured_media, &$save_hook_ran ) {
+		if ( $request !== $saved_request ) {
+			return;
+		}
+
+		$save_hook_ran = true;
+		$request->set_param( 'featured_media', $featured_media );
+		if ( $featured_media ) {
+			update_post_meta( $post->ID, '_thumbnail_id', $featured_media );
+		} else {
+			delete_post_thumbnail( $post );
+		}
+	};
+
+	$hook = 'rest_after_insert_' . $post_type;
+	add_action( $hook, $save_thumbnail, 0, 2 );
+	try {
+		$request->set_param( 'featured_media', null );
+		$response = $callback( $request ) ?? new WP_REST_Response();
+	} finally {
+		remove_action( $hook, $save_thumbnail, 0 );
+		$request->set_param( 'featured_media', $featured_media );
+	}
+
+	if ( ! $save_hook_ran && ! is_wp_error( $response ) ) {
+		$status = rest_ensure_response( $response )->get_status();
+		if ( $status >= 200 && $status < 300 ) {
+			return new WP_Error(
+				'rest_featured_media_not_saved',
+				__( 'The REST controller did not save the featured media.', 'network-media-library' ),
+				[ 'status' => 500 ]
+			);
+		}
 	}
 
 	return $response;
 }
-add_filter( 'rest_request_after_callbacks', __NAMESPACE__ . '\filter_rest_request_after_callbacks', 0, 3 );
+add_filter( 'rest_dispatch_request', __NAMESPACE__ . '\dispatch_rest_post_with_featured_media', PHP_INT_MAX, 4 );
+
+/**
+ * Keeps media embeds from resolving media-site post IDs on the content site.
+ *
+ * @param WP_REST_Response $response Attachment response.
+ * @param WP_Post          $post     Media site attachment.
+ * @return WP_REST_Response Attachment response.
+ */
+function filter_rest_attachment_links( $response, WP_Post $post ) {
+	if ( ! $response instanceof WP_REST_Response || is_media_site() || get_current_blog_id() !== get_site_id() ) {
+		return $response;
+	}
+
+	$links = $response->get_links();
+
+	// Authors are network users. Core resolves the embed on the requesting site.
+	if ( ! empty( $links['author'] ) && $post->post_author ) {
+		$route = '/wp/v2/users/' . $post->post_author;
+		$href  = rest_url( $route );
+
+		foreach ( $links['author'] as $link ) {
+			if ( $href !== $link['href'] ) {
+				continue;
+			}
+
+			// Generate the URL on the content site so its permalink settings apply.
+			$content_href = with_blog(
+				(int) $GLOBALS['current_blog']->blog_id,
+				static function () use ( $route ) {
+					return rest_url( $route );
+				}
+			);
+			$response->remove_link( 'author', $href );
+			$response->add_link( 'author', $content_href, $link['attributes'] );
+			break;
+		}
+	}
+
+	// Replies belong to the media site and can still be fetched directly there.
+	$response->remove_link( 'replies' );
+	foreach ( $links['replies'] ?? [] as $link ) {
+		$link['attributes']['embeddable'] = false;
+		$response->add_link( 'replies', $link['href'], $link['attributes'] );
+	}
+
+	// The media site's parent post has no counterpart on the content site.
+	$response->remove_link( 'https://api.w.org/attached-to' );
+
+	return $response;
+}
+add_filter( 'rest_prepare_attachment', __NAMESPACE__ . '\filter_rest_attachment_links', 10, 2 );
+
+/**
+ * Registers link filters for REST-enabled post types.
+ */
+function add_rest_post_link_filters() {
+	foreach ( get_post_types( [ 'show_in_rest' => true ] ) as $post_type ) {
+		add_filter( "rest_prepare_{$post_type}", __NAMESPACE__ . '\filter_rest_post_links', 10, 2 );
+	}
+}
+add_action( 'rest_api_init', __NAMESPACE__ . '\add_rest_post_link_filters', 99 );
+
+/**
+ * Resolves featured media links against the media site.
+ *
+ * @param WP_REST_Response $response Post response.
+ * @param WP_Post          $post     Content site post.
+ * @return WP_REST_Response Post response.
+ */
+function filter_rest_post_links( $response, WP_Post $post ) {
+	if ( ! $response instanceof WP_REST_Response || is_media_site() || get_current_blog_id() === get_site_id() || ! $response->get_links() ) {
+		return $response;
+	}
+
+	// An attachment parent ID belongs to the media site and can collide with a local post ID.
+	$response->remove_link( 'https://api.w.org/attachment' );
+
+	$featured_media = get_post_thumbnail_id( $post );
+	if ( ! $featured_media ) {
+		return $response;
+	}
+
+	$relation = 'https://api.w.org/featuredmedia';
+	$response->remove_link( $relation );
+
+	$route = with_media_site(
+		static function () use ( $featured_media ) {
+			$attachment = get_post( $featured_media );
+			if ( ! $attachment || 'attachment' !== $attachment->post_type
+				|| ( 'publish' !== get_post_status( $attachment ) && ! current_user_can( 'read_post', $featured_media ) ) ) {
+				return '';
+			}
+
+			return rest_get_route_for_post( $attachment );
+		}
+	);
+
+	if ( $route ) {
+		$response->add_link( $relation, rest_url( $route ), [ 'embeddable' => true ] );
+	}
+
+	return $response;
+}
