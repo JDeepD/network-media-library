@@ -477,7 +477,7 @@ function filter_admin_post_thumbnail_html( $content, $post_id, $thumbnail_id ) {
 
 	/** This filter is documented in wp-admin/includes/post.php */
 	$size  = apply_filters( 'admin_post_thumbnail_size', $size, $thumbnail_id, $post );
-	$image = get_attachment_image( (int) $thumbnail_id, $size );
+	$image = nml_get_attachment_image( (int) $thumbnail_id, $size );
 
 	if ( ! $image ) {
 		return $content;
