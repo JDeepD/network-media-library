@@ -61,7 +61,11 @@ mysql_args=(--host="${db_host%:*}" --user="$db_user")
 if [[ $db_host == *:* ]]; then
 	mysql_args+=(--protocol=TCP --port="${db_host##*:}")
 fi
-mysql_client=$(command -v mysql || command -v mariadb)
+mysql_client=$(command -v mysql || command -v mariadb || true)
+if [[ -z $mysql_client ]]; then
+	echo "Install a MySQL or MariaDB client (mysql or mariadb) to create the test database." >&2
+	exit 1
+fi
 MYSQL_PWD="$db_password" "$mysql_client" "${mysql_args[@]}" --execute="CREATE DATABASE IF NOT EXISTS \`$db_name\`"
 
 # Generate the config with quoted PHP literals so credentials can contain special characters.

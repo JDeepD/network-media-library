@@ -64,14 +64,17 @@ class Test_Rendering extends Multisite_Test_Case {
 		};
 
 		add_filter( 'post_gallery', $callback, 10 );
+		$caught = null;
 		try {
 			filter_post_gallery( '', [], 1 );
-			$this->fail( 'The rendering exception did not propagate.' );
 		} catch ( RuntimeException $exception ) {
-			$this->assertSame( 'Gallery render failed.', $exception->getMessage() );
+			$caught = $exception;
 		} finally {
 			remove_filter( 'post_gallery', $callback, 10 );
 		}
+
+		$this->assertInstanceOf( RuntimeException::class, $caught, 'The rendering exception did not propagate.' );
+		$this->assertSame( 'Gallery render failed.', $caught->getMessage() );
 
 		$this->assertSame( $this->content_site_id, get_current_blog_id() );
 		$this->assertSame( 0, has_filter( 'post_gallery', 'Network_Media_Library\\filter_post_gallery' ) );
@@ -664,14 +667,17 @@ class Test_Rendering extends Multisite_Test_Case {
 		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
 
 		add_filter( 'wp_get_attachment_image_attributes', $throw );
+		$caught = null;
 		try {
 			get_the_post_thumbnail( $post_id, 'medium' );
-			$this->fail( 'The rendering exception did not propagate.' );
 		} catch ( RuntimeException $exception ) {
-			$this->assertSame( 'Attributes failed.', $exception->getMessage() );
+			$caught = $exception;
 		} finally {
 			remove_filter( 'wp_get_attachment_image_attributes', $throw );
 		}
+
+		$this->assertInstanceOf( RuntimeException::class, $caught, 'The rendering exception did not propagate.' );
+		$this->assertSame( 'Attributes failed.', $caught->getMessage() );
 
 		$this->assertFalse( ms_is_switched() );
 		$this->assertSame( $this->content_site_id, get_current_blog_id() );
@@ -697,14 +703,17 @@ class Test_Rendering extends Multisite_Test_Case {
 		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
 
 		add_filter( 'wp_get_attachment_image_src', $throw, 10 );
+		$caught = null;
 		try {
 			get_the_post_thumbnail( $post_id, 'medium' );
-			$this->fail( 'The exception did not propagate.' );
 		} catch ( RuntimeException $exception ) {
-			$this->assertSame( 'Image src failed.', $exception->getMessage() );
+			$caught = $exception;
 		} finally {
 			remove_filter( 'wp_get_attachment_image_src', $throw, 10 );
 		}
+
+		$this->assertInstanceOf( RuntimeException::class, $caught, 'The exception did not propagate.' );
+		$this->assertSame( 'Image src failed.', $caught->getMessage() );
 
 		$this->assertFalse( ms_is_switched() );
 		$this->assertSame( $this->content_site_id, get_current_blog_id() );

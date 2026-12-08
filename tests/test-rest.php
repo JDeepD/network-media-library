@@ -126,12 +126,15 @@ class Test_REST extends Multisite_Test_Case {
 			]
 		);
 
+		$caught = null;
 		try {
 			rest_do_request( '/wp/v2/media/test-exception' );
-			$this->fail( 'The callback did not throw.' );
 		} catch ( RuntimeException $exception ) {
-			$this->assertSame( 'REST test callback failed.', $exception->getMessage() );
+			$caught = $exception;
 		}
+
+		$this->assertInstanceOf( RuntimeException::class, $caught, 'The callback did not throw.' );
+		$this->assertSame( 'REST test callback failed.', $caught->getMessage() );
 
 		$this->assertSame( $this->content_site_id, get_current_blog_id() );
 	}
@@ -533,9 +536,7 @@ class Test_REST extends Multisite_Test_Case {
 			$html = $response->get_data()['rendered'];
 			$this->assertStringContainsString( 'Content site preview', $html );
 			$this->assertStringContainsString( 'src="' . esc_url( $url ) . '"', $html );
-			if ( false === strpos( $html, 'alt="Shared image alt text"' ) ) {
-				$this->markTestIncomplete( 'Issue #20 depends on shared attachment metadata during image rendering.' );
-			}
+			$this->assertStringContainsString( 'alt="Shared image alt text"', $html );
 		} finally {
 			unregister_block_type( $block_name );
 		}
