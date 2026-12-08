@@ -56,4 +56,3 @@ require_once __DIR__ . '/inc/capabilities.php';
 require_once __DIR__ . '/inc/rest.php';
 require_once __DIR__ . '/inc/compat/acf.php';
 require_once __DIR__ . '/inc/compat/classic-editor.php';
-require_once __DIR__ . '/inc/compat/multilingualpress.php';

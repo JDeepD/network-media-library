@@ -21,10 +21,6 @@
 		<exclude name="PEAR.Functions.FunctionCallSignature.CloseBracketLine" />
 	</rule>
 
-	<rule ref="Generic.Files.OneObjectStructurePerFile">
-		<exclude-pattern>*/inc/compat/acf.php</exclude-pattern>
-	</rule>
-
 	<rule ref="WordPress-Docs" />
 
 	<rule ref="WordPress.NamingConventions.ValidHookName">

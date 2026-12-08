@@ -80,7 +80,7 @@ abstract class Multisite_Test_Case extends WP_UnitTestCase {
 	 *
 	 * @param WP_Site $site The request site.
 	 */
-	private function set_request_site( WP_Site $site ) {
+	protected function set_request_site( WP_Site $site ) {
 		switch_to_blog( (int) $site->blog_id );
 
 		// A request starts with an empty switch stack even when it starts on a subsite.
