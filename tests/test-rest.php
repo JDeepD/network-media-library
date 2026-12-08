@@ -9,6 +9,7 @@ namespace Network_Media_Library\Tests;
 
 use RuntimeException;
 use Spy_REST_Server;
+use WP_Error;
 use WP_REST_Request;
 use function Network_Media_Library\with_media_site;
 
@@ -192,6 +193,105 @@ class Test_REST extends Multisite_Test_Case {
 	}
 
 	/**
+	 * The controller knows the new post ID before saving its thumbnail.
+	 */
+	public function test_create_post_with_network_featured_media() {
+		$this->log_in_as_editor();
+		list( $attachment_id ) = $this->create_media_image();
+
+		$request = new WP_REST_Request( 'POST', '/wp/v2/posts' );
+		$request->set_query_params( [ '_fields' => 'id,featured_media' ] );
+		$request->set_body_params(
+			[
+				'title'          => 'Post with shared media',
+				'featured_media' => $attachment_id,
+			]
+		);
+
+		$response = rest_do_request( $request );
+		$this->assertSame( 201, $response->get_status() );
+		$data = $response->get_data();
+		$this->assertSame( $attachment_id, get_post_thumbnail_id( $data['id'] ) );
+		$this->assertSame( $attachment_id, $data['featured_media'] );
+	}
+
+	/**
+	 * A valid image updates the stored thumbnail and zero removes it.
+	 */
+	public function test_update_and_remove_network_featured_media() {
+		$this->log_in_as_editor();
+		$post_id               = self::factory()->post->create();
+		list( $attachment_id ) = $this->create_media_image();
+
+		foreach ( [ $attachment_id, $attachment_id, 0 ] as $featured_media ) {
+			$request  = $this->make_update_request( $post_id, $featured_media );
+			$response = rest_do_request( $request );
+
+			$this->assertSame( 200, $response->get_status() );
+			$this->assertSame( $featured_media, get_post_thumbnail_id( $post_id ) );
+			$this->assertSame( $featured_media, $response->get_data()['featured_media'] );
+		}
+	}
+
+	/**
+	 * Missing IDs and non-image attachments return the normal REST error.
+	 */
+	public function test_invalid_featured_media_does_not_change_the_thumbnail() {
+		$this->log_in_as_editor();
+		$post_id               = self::factory()->post->create();
+		list( $attachment_id ) = $this->create_media_image();
+		update_post_meta( $post_id, '_thumbnail_id', $attachment_id );
+
+		$document_id = with_media_site(
+			static function () {
+				return self::factory()->attachment->create( [ 'post_mime_type' => 'application/pdf' ] );
+			}
+		);
+
+		foreach ( [ $document_id, $document_id + 1000 ] as $invalid_id ) {
+			$response = rest_do_request( $this->make_update_request( $post_id, $invalid_id ) );
+			$this->assertSame( 400, $response->get_status() );
+			$this->assertSame( 'rest_invalid_featured_media', $response->get_data()['code'] );
+			$this->assertSame( $attachment_id, get_post_thumbnail_id( $post_id ) );
+		}
+	}
+
+	/**
+	 * An error in another field must leave the previous thumbnail intact.
+	 */
+	public function test_failed_post_save_does_not_change_the_thumbnail() {
+		$this->log_in_as_editor();
+		$post_id                = self::factory()->post->create();
+		list( $original_id )    = $this->create_media_image();
+		list( $replacement_id ) = $this->create_media_image();
+		update_post_meta( $post_id, '_thumbnail_id', $original_id );
+
+		register_rest_field(
+			'post',
+			'nml_test_field',
+			[
+				'update_callback' => static function () {
+					return new WP_Error( 'nml_invalid_field', 'Invalid field.', [ 'status' => 400 ] );
+				},
+			]
+		);
+
+		try {
+			foreach ( [ $replacement_id, 0 ] as $featured_media ) {
+				$request = $this->make_update_request( $post_id, $featured_media );
+				$request->set_param( 'nml_test_field', 'invalid' );
+
+				$response = rest_do_request( $request );
+				$this->assertSame( 400, $response->get_status() );
+				$this->assertSame( 'nml_invalid_field', $response->get_data()['code'] );
+				$this->assertSame( $original_id, get_post_thumbnail_id( $post_id ) );
+			}
+		} finally {
+			unset( $GLOBALS['wp_rest_additional_fields']['post']['nml_test_field'] );
+		}
+	}
+
+	/**
 	 * Registers a site-sensitive endpoint that can participate in a REST batch.
 	 *
 	 * @param string   $route_namespace REST API namespace.
@@ -220,6 +320,28 @@ class Test_REST extends Multisite_Test_Case {
 				],
 			]
 		);
+	}
+
+	/**
+	 * Makes a request to update a post's featured image.
+	 *
+	 * @param int $post_id        Local post ID.
+	 * @param int $featured_media Requested thumbnail ID, or zero to remove it.
+	 * @return WP_REST_Request Update request.
+	 */
+	private function make_update_request( int $post_id, int $featured_media ): WP_REST_Request {
+		$request = new WP_REST_Request( 'POST', '/wp/v2/posts/' . $post_id );
+		$request->set_body_params( [ 'featured_media' => $featured_media ] );
+		$request->set_query_params( [ '_fields' => 'featured_media' ] );
+
+		return $request;
+	}
+
+	/**
+	 * Authenticates a user who can save posts on the content site.
+	 */
+	private function log_in_as_editor() {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'editor' ] ) );
 	}
 
 	/**

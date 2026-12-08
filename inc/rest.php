@@ -9,7 +9,11 @@ declare( strict_types=1 );
 
 namespace Network_Media_Library;
 
+use WP_Error;
+use WP_Post;
+use WP_REST_Posts_Controller;
 use WP_REST_Request;
+use WP_REST_Response;
 use WP_REST_Server;
 
 /**
@@ -145,45 +149,110 @@ function filter_rest_media_endpoints( array $endpoints ): array {
 add_filter( 'rest_endpoints', __NAMESPACE__ . '\filter_rest_media_endpoints', PHP_INT_MAX );
 
 /**
- * Filter REST API responses for post saves which include featured_media
- * field and force the post meta update even if the id doesn't exist on the
- * current site.
+ * Identifies the registered post type for a post controller.
  *
- * @param \WP_HTTP_Response|\WP_Error $response REST response.
- * @param array                       $handler  Route handler.
- * @param WP_REST_Request             $request  REST request.
- *
- * @return \WP_HTTP_Response|\WP_Error
- *
- * @wp-hook rest_request_after_callbacks
+ * @param WP_REST_Posts_Controller $controller REST post controller.
+ * @return string Post type name, or an empty string if the controller is unregistered.
  */
-function filter_rest_request_after_callbacks( $response, array $handler, WP_REST_Request $request ) {
-	if ( is_media_site() ) {
-		return $response;
+function get_rest_controller_post_type( WP_REST_Posts_Controller $controller ): string {
+	if ( ! method_exists( 'WP_Post_Type', 'get_rest_controller' ) ) {
+		// WordPress 4.9 does not expose post type controllers.
+		return $controller->get_item_schema()['title'] ?? '';
 	}
 
-	$featured_image = (int) $request['featured_media'] ?? null;
+	foreach ( get_post_types( [ 'show_in_rest' => true ], 'objects' ) as $post_type ) {
+		if ( $controller === $post_type->get_rest_controller() ) {
+			return $post_type->name;
+		}
+	}
 
-	if ( $featured_image ) {
-		$attachment = with_media_site(
-			static function () use ( $featured_image ) {
-				return get_post( $featured_image );
-			}
-		);
+	return '';
+}
 
-		$post_id = (int) $request['id'] ?? null;
+/**
+ * Saves shared featured media when a REST post write completes.
+ *
+ * WordPress's thumbnail handler looks up attachments locally. Validate the
+ * image in the media library and let WordPress complete the post write before
+ * setting the thumbnail. The controller can then prepare its response normally.
+ *
+ * @param mixed           $result  Pre-calculated dispatch result, if any.
+ * @param WP_REST_Request $request REST request.
+ * @param string          $route   Matched route pattern.
+ * @param array           $handler Matched route handler.
+ * @return mixed REST response, error, or the original dispatch result.
+ */
+function dispatch_rest_post_with_featured_media( $result, WP_REST_Request $request, string $route, array $handler ) {
+	if ( null !== $result || ! isset( $request['featured_media'], $handler['args']['featured_media'] ) || is_media_site() || get_current_blog_id() === get_site_id() ) {
+		return $result;
+	}
 
-		if ( $attachment ) {
-			update_post_meta( $post_id, '_thumbnail_id', $featured_image );
-		} else {
-			delete_post_meta( $post_id, '_thumbnail_id' );
+	$callback = $handler['callback'];
+	if ( ! is_array( $callback ) || ! $callback[0] instanceof WP_REST_Posts_Controller
+		|| ! in_array( $callback[1], [ 'create_item', 'update_item' ], true ) ) {
+		return $result;
+	}
+
+	$post_type = get_rest_controller_post_type( $callback[0] );
+	if ( ! $post_type ) {
+		return $result;
+	}
+
+	$featured_media = (int) $request['featured_media'];
+
+	if ( $featured_media && ! with_media_site(
+		static function () use ( $featured_media ) {
+			return $featured_media > 0 && 'attachment' === get_post_type( $featured_media )
+				&& wp_get_attachment_image( $featured_media, 'thumbnail' );
+		}
+	) ) {
+		return new WP_Error( 'rest_invalid_featured_media', __( 'Invalid featured media ID.' ), [ 'status' => 400 ] );
+	}
+
+	$save_thumbnail = static function ( WP_Post $post, WP_REST_Request $saved_request ) use ( $request, $featured_media ) {
+		if ( $request !== $saved_request ) {
+			return;
 		}
 
-		$data                   = $response->get_data();
-		$data['featured_media'] = $featured_image;
-		$response->set_data( $data );
+		$request->set_param( 'featured_media', $featured_media );
+		if ( $featured_media ) {
+			update_post_meta( $post->ID, '_thumbnail_id', $featured_media );
+		} else {
+			delete_post_thumbnail( $post );
+		}
+	};
+
+	$hook          = 'rest_after_insert_' . $post_type;
+	$hook_callback = $save_thumbnail;
+	$accepted_args = 2;
+
+	if ( ! method_exists( 'WP_Post_Type', 'get_rest_controller' ) ) {
+		// WordPress 4.9 reaches response preparation after completing the write.
+		$hook          = 'rest_prepare_' . $post_type;
+		$accepted_args = 3;
+		$hook_callback = static function ( $response, WP_Post $post, WP_REST_Request $prepared_request ) use ( $request, $save_thumbnail ) {
+			if ( $request !== $prepared_request || ! $response instanceof WP_REST_Response || $response->is_error() ) {
+				return $response;
+			}
+
+			$save_thumbnail( $post, $prepared_request );
+			$data = $response->get_data();
+			if ( is_array( $data ) && array_key_exists( 'featured_media', $data ) ) {
+				$data['featured_media'] = (int) get_post_thumbnail_id( $post );
+				$response->set_data( $data );
+			}
+
+			return $response;
+		};
 	}
 
-	return $response;
+	add_filter( $hook, $hook_callback, 0, $accepted_args );
+	try {
+		$request->set_param( 'featured_media', null );
+		return $callback( $request );
+	} finally {
+		remove_filter( $hook, $hook_callback, 0 );
+		$request->set_param( 'featured_media', $featured_media );
+	}
 }
-add_filter( 'rest_request_after_callbacks', __NAMESPACE__ . '\filter_rest_request_after_callbacks', 0, 3 );
+add_filter( 'rest_dispatch_request', __NAMESPACE__ . '\dispatch_rest_post_with_featured_media', PHP_INT_MAX, 4 );
