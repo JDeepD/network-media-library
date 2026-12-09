@@ -68,6 +68,17 @@ fi
 printf '%s\n' "$scf_release" > "$staging_dir/scf-release-name"
 mv "$staging_dir/scf-release-name" "$tests_dir/scf-release-name"
 
+# Pin the fixture for the Distributor network connection tests.
+distributor_version=2.3.2
+distributor_release="distributor-$distributor_version"
+if [[ ! -d "$tests_dir/$distributor_release" ]]; then
+	curl -fsSL --retry 2 --connect-timeout 10 --speed-time 20 --speed-limit 1024 "https://github.com/10up/distributor/releases/download/$distributor_version/distributor.zip" -o "$staging_dir/distributor.zip"
+	unzip -q "$staging_dir/distributor.zip" -d "$staging_dir"
+	mv "$staging_dir/distributor" "$tests_dir/$distributor_release"
+fi
+printf '%s\n' "$distributor_release" > "$staging_dir/distributor-release-name"
+mv "$staging_dir/distributor-release-name" "$tests_dir/distributor-release-name"
+
 mysql_args=(--host="${db_host%:*}" --user="$db_user")
 if [[ $db_host == *:* ]]; then
 	mysql_args+=(--protocol=TCP --port="${db_host##*:}")

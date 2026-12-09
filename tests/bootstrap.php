@@ -16,6 +16,12 @@ if ( is_readable( $tests_dir . '/scf-release-name' ) ) {
 	$scf_plugin = $tests_dir . '/' . trim( file_get_contents( $tests_dir . '/scf-release-name' ) ) . '/secure-custom-fields.php';
 }
 
+$distributor_plugin = '';
+if ( is_readable( $tests_dir . '/distributor-release-name' ) ) {
+	// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Read the local path before bootstrapping WordPress.
+	$distributor_plugin = $tests_dir . '/' . trim( file_get_contents( $tests_dir . '/distributor-release-name' ) ) . '/distributor.php';
+}
+
 if ( is_readable( $tests_dir . '/release-name' ) ) {
 	// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Read the local path before bootstrapping WordPress.
 	$tests_dir .= '/' . trim( file_get_contents( $tests_dir . '/release-name' ) );
@@ -35,7 +41,7 @@ require_once $tests_dir . '/includes/functions.php';
 
 tests_add_filter(
 	'muplugins_loaded',
-	static function () use ( $scf_plugin ) {
+	static function () use ( $scf_plugin, $distributor_plugin ) {
 		// An isolated PHPUnit process runs from stdin and has no script path.
 		if ( empty( $_SERVER['SCRIPT_FILENAME'] ) ) {
 			$_SERVER['SCRIPT_FILENAME'] = ABSPATH . 'index.php';
@@ -45,6 +51,10 @@ tests_add_filter(
 
 		if ( is_readable( $scf_plugin ) ) {
 			require $scf_plugin;
+		}
+
+		if ( is_readable( $distributor_plugin ) ) {
+			require $distributor_plugin;
 		}
 	}
 );

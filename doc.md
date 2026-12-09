@@ -124,6 +124,7 @@ The plugin works with built-in WordPress media features: uploading, cropping, in
 Explicitly supported plugins:
 
 * [Advanced Custom Fields](https://wordpress.org/plugins/advanced-custom-fields/)
+* [Distributor](https://distributorplugin.com/) network connections. See [Distributor](#distributor).
 * [Regenerate Thumbnails](https://wordpress.org/plugins/regenerate-thumbnails/)
 
 The plugin also supports the files service on [WordPress VIP](https://wpvip.com/). See [WordPress VIP](#wordpress-vip).
@@ -150,9 +151,38 @@ Keep Settings → Media identical on the media site and the content sites. VIP r
 
 With VIP's file ACL (`VIP_FILES_ACL_ENABLED`) and the `restrict-unpublished-files` setting, a file is restricted while its attachment's parent post isn't published. Uploads from content sites are stored on the media site without a parent (`post_parent` is `0`), so they stay public. A file uploaded on the media site while editing an unpublished post there is restricted on every site until that post is published.
 
+### Distributor
+
+For Distributor's network connections (push and pull between sites on the network), sites that share the media library keep shared IDs instead of copying files:
+
+* The target post gets the source post's shared featured image ID. Updating the source post updates or removes it.
+* Shared images in the content keep their IDs, `wp-image-{ID}` classes and URLs with either media handling setting. Distributor doesn't copy them to the target site, including when the source site has its own post or attachment with the same ID.
+* Attachments that the source site stores itself (marked local with `network-media-library/is_media_site_attachment`) are copied as usual. The copies are attachments of the target site, so mark them as local there too.
+* A shared ID that the target site treats as its own attachment can't be kept, so Distributor copies the media site's file instead.
+
+Connections to sites outside the network can't keep shared IDs. On a content site, the plugin leaves a shared featured image out of Distributor's media list, so the receiving site gets no featured image, and shared images in the content keep their media site URLs. Distributor lists a shared content image only when the source site has its own post with the same ID; the plugin then describes the media site's file, so the receiving site copies the right image.
+
+Data registered with `distributor_register_data()` and `'type' => 'media'` uses Distributor's own callbacks, which look the ID up on the source site and copy that file to the target site. If the source site has its own attachment with the same ID, the target gets a copy of that unrelated file. To keep shared IDs over network connections, register the media callbacks yourself:
+
+```php
+distributor_register_data( 'hero_image', [
+	'location'           => 'post_meta',
+	'attributes'         => [ 'meta_key' => 'hero_image_id' ],
+	'pre_distribute_cb'  => static function ( $media_id, $source_post_id ) {
+		// Without extra data, Distributor keeps the ID on the target site.
+		if ( Network_Media_Library\is_media_site_attachment( $media_id ) ) {
+			return [];
+		}
+
+		return distributor_media_pre_distribute_callback( $media_id, $source_post_id );
+	},
+	'post_distribute_cb' => 'distributor_media_post_distribute_callback',
+] );
+```
+
 ## Development
 
-Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, unzip, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables. The installer downloads Secure Custom Fields 6.9.10 for the ACF integration tests. The ACF tests report a skip if Secure Custom Fields is absent. The WordPress VIP tests use stand-ins for VIP's callbacks in `tests/vip/`.
+Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, unzip, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables. The installer downloads Secure Custom Fields 6.9.10 for the ACF integration tests and Distributor 2.3.2 for the Distributor tests. Those tests report a skip if the plugin is absent. The WordPress VIP tests use stand-ins for VIP's callbacks in `tests/vip/`.
 
 ```sh
 composer install
