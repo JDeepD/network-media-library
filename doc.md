@@ -126,6 +126,8 @@ Explicitly supported plugins:
 * [Advanced Custom Fields](https://wordpress.org/plugins/advanced-custom-fields/)
 * [Regenerate Thumbnails](https://wordpress.org/plugins/regenerate-thumbnails/)
 
+The plugin also supports the files service on [WordPress VIP](https://wpvip.com/). See [WordPress VIP](#wordpress-vip).
+
 ACF/SCF Image, File and Gallery fields resolve shared media, including the basic file uploader (`uploader => 'basic'`) via `acf/save_post` and database-stored content-site field definitions in media modal validation and Gallery sidebar AJAX (authenticated and unauthenticated `nopriv`). For readable attachments, REST standard uses the configured return format. In REST light, Image and File use their configured formats and Gallery returns IDs. Use the site ownership filter for older attachments stored locally. A gallery with both local and shared attachments keeps the saved IDs when edited and displays an empty control. Gallery sidebar updates and sorting operate on attachments from one site per request. SCF's `format_value_for_jsonld()` methods run outside `acf/format_value` and look up attachments on the current site.
 
 Register Attachment field groups in PHP or Local JSON, or save them on the media site. The media modal loads fields from the media site, so groups saved only in a content site's database are unavailable there.
@@ -136,9 +138,21 @@ REST media requests that explicitly query non-default statuses or reassign an at
 
 When a plugin nests new post inserts on the same content site before `save_post`, it should set the shared featured image after insertion.
 
+### WordPress VIP
+
+VIP's files service doesn't create image files for each size. It adds the sizes to attachment metadata when the metadata is read, and its Image block filter sets an image's width and height from those sizes. The plugin adjusts both:
+
+* VIP caches the sizes by attachment ID for the rest of the request. Core and VIP read a shared image's metadata on the content site before the plugin switches. If the content site has its own attachment with the same ID, the shared image then gets that attachment's sizes, with `srcset` and lightbox URLs to a file that doesn't exist, and a local attachment read after a shared one gets the shared image's sizes. The plugin replaces VIP's `a8c_files_maybe_inject_image_sizes()` with the same size generation (VIP's `ImageSizes`), cached per site. On a content site it leaves the local metadata of a shared ID without VIP sizes.
+* VIP's Image block filter (`A8C_Files::fix_img_block_sizes()`) runs on the media site for a block whose `id` is a shared image, including Image blocks in a Gallery block. Thumbnail, medium, large and theme sizes get the shared image's width and height instead of core's full-size dimensions. Legacy local attachments and requests on the media site are unchanged.
+* With Jetpack's image CDN (`WPCOM_VIP_USE_JETPACK_PHOTON`), VIP serves a site's own images from its domain. On a content site with its own domain, a shared image in post content would go through the public Jetpack CDN. The plugin serves it from the media site's domain.
+
+Keep Settings → Media identical on the media site and the content sites. VIP reads the thumbnail, medium and large sizes once per request (`ImageSizes::$sizes`) from the site that first generates sizes, so different values produce different sizes depending on which site renders first.
+
+With VIP's file ACL (`VIP_FILES_ACL_ENABLED`) and the `restrict-unpublished-files` setting, a file is restricted while its attachment's parent post isn't published. Uploads from content sites are stored on the media site without a parent (`post_parent` is `0`), so they stay public. A file uploaded on the media site while editing an unpublished post there is restricted on every site until that post is published.
+
 ## Development
 
-Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, unzip, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables. The installer downloads Secure Custom Fields 6.9.10 for the ACF integration tests. The ACF tests report a skip if Secure Custom Fields is absent.
+Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, unzip, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables. The installer downloads Secure Custom Fields 6.9.10 for the ACF integration tests. The ACF tests report a skip if Secure Custom Fields is absent. The WordPress VIP tests use stand-ins for VIP's callbacks in `tests/vip/`.
 
 ```sh
 composer install
