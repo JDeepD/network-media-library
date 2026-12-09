@@ -38,7 +38,7 @@ jobs:
           extensions: gd, mysqli
           coverage: none
       - run: composer install --no-interaction --prefer-dist
-      - name: Install WordPress and Secure Custom Fields
+      - name: Install WordPress, Secure Custom Fields and Distributor
         run: bin/install-wp-tests.sh nml_tests root root "127.0.0.1:${{ job.services.mariadb.ports['3306'] }}" latest
       - run: composer test
         env:

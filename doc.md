@@ -124,7 +124,10 @@ The plugin works with built-in WordPress media features: uploading, cropping, in
 Explicitly supported plugins:
 
 * [Advanced Custom Fields](https://wordpress.org/plugins/advanced-custom-fields/)
+* [Distributor](https://distributorplugin.com/) network connections. See [Distributor](#distributor).
 * [Regenerate Thumbnails](https://wordpress.org/plugins/regenerate-thumbnails/)
+
+The plugin also supports the files service on [WordPress VIP](https://wpvip.com/). See [WordPress VIP](#wordpress-vip).
 
 ACF/SCF Image, File and Gallery fields resolve shared media, including the basic file uploader (`uploader => 'basic'`) via `acf/save_post` and database-stored content-site field definitions in media modal validation and Gallery sidebar AJAX (authenticated and unauthenticated `nopriv`). For readable attachments, REST standard uses the configured return format. In REST light, Image and File use their configured formats and Gallery returns IDs. Use the site ownership filter for older attachments stored locally. A gallery with both local and shared attachments keeps the saved IDs when edited and displays an empty control. Gallery sidebar updates and sorting operate on attachments from one site per request. SCF's `format_value_for_jsonld()` methods run outside `acf/format_value` and look up attachments on the current site.
 
@@ -136,9 +139,53 @@ REST media requests that explicitly query non-default statuses or reassign an at
 
 When a plugin nests new post inserts on the same content site before `save_post`, it should set the shared featured image after insertion.
 
+### WordPress VIP
+
+VIP's files service doesn't create image files for each size. It adds the sizes to attachment metadata when the metadata is read, and its Image block filter sets an image's width and height from those sizes. The plugin adjusts both:
+
+* VIP caches the sizes by attachment ID for the rest of the request. Core and VIP read a shared image's metadata on the content site before the plugin switches. If the content site has its own attachment with the same ID, the shared image then gets that attachment's sizes, with `srcset` and lightbox URLs to a file that doesn't exist, and a local attachment read after a shared one gets the shared image's sizes. The plugin replaces VIP's `a8c_files_maybe_inject_image_sizes()` with `Network_Media_Library\vip_inject_image_sizes()`, which generates the same sizes with VIP's `ImageSizes` and caches them per site. It generates them again when the file, dimensions or file size in the metadata change, for example after `wp_update_attachment_metadata()` in the same request. On a content site it leaves the local metadata of a shared ID without VIP sizes.
+* VIP reads the thumbnail, medium and large size settings once per request (`ImageSizes::$sizes`), on the site that first generates sizes. The plugin reads them for each site, so shared images use the media site's Settings → Media sizes and a content site's own attachments use that site's. Setting `ImageSizes::$sizes` to `null` makes every site read its settings again.
+* VIP's Image block filter (`A8C_Files::fix_img_block_sizes()`) runs on the media site when the block's first image has the `wp-image-{ID}` class of a shared image and the block's size isn't `full`. This includes Image blocks in a Gallery block, blocks without an `id` attribute and IDs set by Block Bindings. Thumbnail, medium, large and theme sizes get the shared image's width and height instead of core's full-size dimensions. Legacy local attachments, full-size blocks and requests on the media site are unchanged.
+* With Jetpack's image CDN (`WPCOM_VIP_USE_JETPACK_PHOTON`), VIP serves a site's own images from its domain. On a content site with its own domain, a shared image in post content would go through the public Jetpack CDN. The plugin serves it from the media site's domain.
+
+With VIP's file ACL (`VIP_FILES_ACL_ENABLED`) and the `restrict-unpublished-files` setting, a file is restricted while its attachment's parent post isn't published. Uploads from content sites are stored on the media site without a parent (`post_parent` is `0`), so they stay public. A file uploaded on the media site while editing an unpublished post there is restricted on every site until that post is published.
+
+### Distributor
+
+For Distributor's network connections (push and pull between sites on the network), sites that share the media library keep shared IDs instead of copying files:
+
+* The target post gets the source post's shared featured image ID. Updating the source post updates or removes it.
+* Shared images in the content keep their IDs, `wp-image-{ID}` classes and URLs with either media handling setting. Distributor doesn't copy them to the target site, including when the source site has its own post or attachment with the same ID.
+* Attachments that the source site stores itself (marked local with `network-media-library/is_media_site_attachment`) are copied as usual. The copies are attachments of the target site, so mark them as local there too.
+* A shared ID that the target site treats as its own attachment can't be kept. For the featured image, Distributor copies the media site's file instead. For an image in the content, it does so only with **Process the featured image and any attached images**, and then updates the content to the copy's ID and URL. With the default **Process the featured image only**, Distributor leaves the content as it is, so the ID refers to the target site's own attachment.
+
+Connections to sites outside the network (external connections) can't keep shared IDs:
+
+* When a content site sends a post, whether it pushes the post, the other site pulls it or Distributor sends a subscription update, the plugin adds the media site's file for a shared featured image to Distributor's media list. The receiving site copies the file and sets it as the featured image. The shared ID isn't sent in the post meta. If the media site has no attachment with that ID, the receiving post gets no featured image.
+* Shared images in the content keep their media site URLs. Distributor lists a shared content image only when the source site has its own post with the same ID; the plugin then describes the media site's file, so the receiving site copies the right image. If the media site has no attachment with that ID, the plugin sends an empty item instead of the local post's title, text, meta or file.
+* When a content site receives a post from an external connection, Distributor copies its media to that site's own uploads, not to the media site. Mark those attachments as local with `network-media-library/is_media_site_attachment`, like copies from network connections.
+
+Data registered with `distributor_register_data()` and `'type' => 'media'` uses Distributor's own callbacks, which look the ID up on the source site and copy that file to the target site. If the source site has its own attachment with the same ID, the target gets a copy of that unrelated file. To keep shared IDs over network connections, register the media callbacks yourself:
+
+```php
+distributor_register_data( 'hero_image', [
+	'location'           => 'post_meta',
+	'attributes'         => [ 'meta_key' => 'hero_image_id' ],
+	'pre_distribute_cb'  => static function ( $media_id, $source_post_id ) {
+		// Without extra data, Distributor keeps the ID on the target site.
+		if ( Network_Media_Library\is_media_site_attachment( $media_id ) ) {
+			return [];
+		}
+
+		return distributor_media_pre_distribute_callback( $media_id, $source_post_id );
+	},
+	'post_distribute_cb' => 'distributor_media_post_distribute_callback',
+] );
+```
+
 ## Development
 
-Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, unzip, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables. The installer downloads Secure Custom Fields 6.9.10 for the ACF integration tests. The ACF tests report a skip if Secure Custom Fields is absent.
+Use PHP 7.4 or 8.3 with GD and MySQLi, Composer, curl, unzip, and a MySQL or MariaDB client. Supply a dedicated test database for each checkout. The WordPress test runner resets its test tables. The installer downloads Secure Custom Fields 6.9.10 for the ACF integration tests and Distributor 2.3.2 for the Distributor tests. Those tests report a skip if the plugin is absent. The WordPress VIP tests use stand-ins for VIP's callbacks in `tests/vip/`.
 
 ```sh
 composer install
