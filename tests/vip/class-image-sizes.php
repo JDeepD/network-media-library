@@ -44,19 +44,33 @@ class ImageSizes {
 	public function __construct( $attachment_id, $data ) {
 		$this->attachment_id = $attachment_id;
 		$this->data          = $data;
+		$this->generate_sizes();
+	}
 
+	/**
+	 * Reads theme sizes and the size settings of the current site, like VIP copies from `wp_generate_attachment_metadata()`.
+	 *
+	 * @return array[] Size settings keyed by name.
+	 */
+	protected function generate_sizes() {
 		if ( null !== static::$sizes ) {
-			return;
+			return static::$sizes;
 		}
 
-		static::$sizes = [];
+		$additional_sizes = wp_get_additional_image_sizes();
+		$sizes            = [];
+
 		foreach ( get_intermediate_image_sizes() as $size ) {
-			static::$sizes[ $size ] = [
-				'width'  => (int) get_option( "{$size}_size_w" ),
-				'height' => (int) get_option( "{$size}_size_h" ),
-				'crop'   => (bool) get_option( "{$size}_crop" ),
+			$sizes[ $size ] = [
+				'width'  => isset( $additional_sizes[ $size ]['width'] ) ? intval( $additional_sizes[ $size ]['width'] ) : get_option( "{$size}_size_w" ),
+				'height' => isset( $additional_sizes[ $size ]['height'] ) ? intval( $additional_sizes[ $size ]['height'] ) : get_option( "{$size}_size_h" ),
+				'crop'   => isset( $additional_sizes[ $size ]['crop'] ) ? $additional_sizes[ $size ]['crop'] : get_option( "{$size}_crop" ),
 			];
 		}
+
+		static::$sizes = $sizes;
+
+		return $sizes;
 	}
 
 	/**
@@ -65,11 +79,11 @@ class ImageSizes {
 	 * @return array[] Sizes keyed by name.
 	 */
 	public function generate_sizes_meta() {
-		$sizes = apply_filters( 'intermediate_image_sizes_advanced', static::$sizes, $this->data, $this->attachment_id );
+		$sizes = (array) apply_filters( 'intermediate_image_sizes_advanced', static::$sizes, $this->data, $this->attachment_id );
 		$meta  = [];
 
 		foreach ( $sizes as $name => $size ) {
-			$dimensions = image_resize_dimensions( $this->data['width'], $this->data['height'], $size['width'], $size['height'], $size['crop'] );
+			$dimensions = image_resize_dimensions( $this->data['width'], $this->data['height'], (int) $size['width'], (int) $size['height'], (bool) $size['crop'] );
 			if ( ! $dimensions ) {
 				continue;
 			}
@@ -79,7 +93,7 @@ class ImageSizes {
 				'width'     => $dimensions[4],
 				'height'    => $dimensions[5],
 				'mime-type' => get_post_mime_type( $this->attachment_id ),
-				'filesize'  => 0,
+				'filesize'  => $this->data['filesize'] ?? 0,
 			];
 		}
 

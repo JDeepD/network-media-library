@@ -8,11 +8,13 @@
 namespace Network_Media_Library\Tests;
 
 use A8C_Files;
-use A8C_Files_Utils;
 use Automattic\VIP\Files\ImageSizes;
 use WP_HTML_Tag_Processor;
 use function Network_Media_Library\setup_vip_files_compat;
+use function Network_Media_Library\vip_fix_image_block_sizes;
+use function Network_Media_Library\vip_inject_image_sizes;
 use function Network_Media_Library\with_media_site;
+use function Network_Media_Library\wrap_vip_fix_img_block_sizes;
 
 require_once __DIR__ . '/vip/class-a8c-files.php';
 require_once __DIR__ . '/vip/class-a8c-files-utils.php';
@@ -55,6 +57,12 @@ class Test_VIP extends Multisite_Test_Case {
 		ImageSizes::$sizes                    = null;
 		$GLOBALS['nml_test_vip_cached_sizes'] = [];
 
+		if ( get_block_bindings_source( 'nml-test/image-id' ) ) {
+			unregister_block_bindings_source( 'nml-test/image-id' );
+		}
+
+		remove_image_size( 'nml-card' );
+
 		parent::tear_down();
 	}
 
@@ -69,6 +77,27 @@ class Test_VIP extends Multisite_Test_Case {
 		foreach ( $GLOBALS['wp_filter']['render_block_core/image']->callbacks[10] as $callback ) {
 			$this->assertFalse( is_array( $callback['function'] ) && $callback['function'][0] instanceof A8C_Files, 'VIP\'s block callback should be wrapped.' );
 		}
+	}
+
+	/**
+	 * Every VIP Image block callback is wrapped, including a second files service instance.
+	 */
+	public function test_wraps_every_vip_block_callback() {
+		add_filter( 'render_block_core/image', [ new A8C_Files(), 'fix_img_block_sizes' ], 20 );
+		add_filter( 'render_block_core/image', [ new A8C_Files(), 'fix_img_block_sizes' ], 20 );
+
+		wrap_vip_fix_img_block_sizes();
+
+		foreach ( $GLOBALS['wp_filter']['render_block_core/image']->callbacks as $callbacks ) {
+			foreach ( $callbacks as $callback ) {
+				$this->assertFalse( is_array( $callback['function'] ) && $callback['function'][0] instanceof A8C_Files, 'Each VIP block callback should be wrapped.' );
+			}
+		}
+
+		$url = $this->create_media_image();
+		$this->create_local_image();
+
+		$this->assertSame( [ self::ID => [ 300, 150 ] ], $this->get_image_dimensions( do_blocks( $this->image_block( self::ID, 'medium', $url ) ) ) );
 	}
 
 	/**
@@ -138,6 +167,102 @@ class Test_VIP extends Multisite_Test_Case {
 		$sizes = wp_get_attachment_metadata( self::ID )['sizes'];
 		$this->assertSame( 'local.jpg?resize=300,225', $sizes['medium']['file'] );
 		$this->assertSame( [ 300, 225 ], [ $sizes['medium']['width'], $sizes['medium']['height'] ] );
+	}
+
+	/**
+	 * Updating an attachment's metadata in the same request regenerates its sizes.
+	 */
+	public function test_metadata_update_regenerates_sizes() {
+		$this->create_media_image();
+		$this->assertSame( [ 300, 150 ], $this->get_medium_size( $this->get_media_site_sizes() ) );
+
+		with_media_site(
+			static function () {
+				wp_update_attachment_metadata(
+					self::ID,
+					[
+						'width'  => 1000,
+						'height' => 1000,
+						'file'   => '2024/01/hub.jpg',
+					]
+				);
+			}
+		);
+
+		$this->assertSame( [ 300, 300 ], $this->get_medium_size( $this->get_media_site_sizes() ) );
+	}
+
+	/**
+	 * Data provider of the order in which a local and a media site attachment are read.
+	 *
+	 * @return array[] Whether the local attachment is read first.
+	 */
+	public function data_read_order() {
+		return [
+			'local first'      => [ true ],
+			'media site first' => [ false ],
+		];
+	}
+
+	/**
+	 * Each attachment gets the Settings → Media sizes of the site that stores it, whichever site generates sizes first.
+	 *
+	 * @dataProvider data_read_order
+	 *
+	 * @param bool $local_first Whether the local attachment is read first.
+	 */
+	public function test_sizes_use_settings_of_site_that_stores_attachment( bool $local_first ) {
+		update_option( 'medium_size_w', 400 );
+		update_option( 'medium_size_h', 400 );
+		$this->create_media_image();
+		$this->create_image( self::ID + 1, '2024/01/local.jpg', 600, 450 );
+		$this->mark_local( self::ID + 1 );
+
+		if ( $local_first ) {
+			$local = $this->get_medium_size( wp_get_attachment_metadata( self::ID + 1 )['sizes'] );
+			$media = $this->get_medium_size( $this->get_media_site_sizes() );
+		} else {
+			$media = $this->get_medium_size( $this->get_media_site_sizes() );
+			$local = $this->get_medium_size( wp_get_attachment_metadata( self::ID + 1 )['sizes'] );
+		}
+
+		$this->assertSame( [ 400, 300 ], $local, 'The local attachment should use the content site\'s medium size.' );
+		$this->assertSame( [ 300, 150 ], $media, 'The media site attachment should use the media site\'s medium size.' );
+	}
+
+	/**
+	 * Resetting VIP's size settings makes each site read its settings again.
+	 */
+	public function test_reset_size_settings_are_read_again() {
+		$this->create_media_image();
+		$this->assertSame( [ 300, 150 ], $this->get_medium_size( $this->get_media_site_sizes() ) );
+
+		update_blog_option( $this->media_site_id, 'medium_size_w', 200 );
+		update_blog_option( $this->media_site_id, 'medium_size_h', 200 );
+		ImageSizes::$sizes = null;
+
+		$this->assertSame( [ 200, 100 ], $this->get_medium_size( $this->get_media_site_sizes() ) );
+	}
+
+	/**
+	 * Theme sizes get the dimensions VIP generates for them.
+	 */
+	public function test_theme_sizes_are_generated() {
+		add_image_size( 'nml-card', 800, 400, true );
+		$this->create_media_image();
+
+		$sizes = $this->get_media_site_sizes();
+
+		$this->assertSame( 'hub.jpg?resize=800,400', $sizes['nml-card']['file'] );
+		$this->assertSame( [ 800, 400 ], [ $sizes['nml-card']['width'], $sizes['nml-card']['height'] ] );
+	}
+
+	/**
+	 * Metadata that isn't an array is returned unchanged.
+	 */
+	public function test_non_array_metadata_is_unchanged() {
+		$this->assertSame( 'not metadata', vip_inject_image_sizes( 'not metadata', self::ID ) );
+		$this->assertFalse( vip_inject_image_sizes( false, self::ID ) );
 	}
 
 	/**
@@ -238,6 +363,109 @@ class Test_VIP extends Multisite_Test_Case {
 	}
 
 	/**
+	 * VIP's Image block size fix reads the rendered image's ID for a block without an `id` attribute.
+	 */
+	public function test_image_block_without_id_attribute_gets_media_site_size() {
+		$url = $this->create_media_image();
+		$this->create_local_image();
+
+		$html = do_blocks(
+			sprintf(
+				'<!-- wp:image {"sizeSlug":"medium"} --><figure class="wp-block-image size-medium"><img src="%1$s" alt="" class="wp-image-%2$d"/></figure><!-- /wp:image -->',
+				esc_url( $url ),
+				self::ID
+			)
+		);
+
+		$this->assertSame( [ self::ID => [ 300, 150 ] ], $this->get_image_dimensions( $html ) );
+	}
+
+	/**
+	 * Data provider of an Image block's saved ID and the ID that Block Bindings sets.
+	 *
+	 * @return array[] Saved ID, bound ID and the expected dimensions.
+	 */
+	public function data_bound_image_ids() {
+		return [
+			'local fallback, shared bound ID' => [ self::ID + 1, self::ID, [ 300, 150 ] ],
+			'shared fallback, local bound ID' => [ self::ID, self::ID + 1, [ 300, 225 ] ],
+		];
+	}
+
+	/**
+	 * VIP's Image block size fix follows an ID set by Block Bindings, not the block's saved `id` attribute.
+	 *
+	 * @dataProvider data_bound_image_ids
+	 *
+	 * @param int   $saved_id   ID saved in the block.
+	 * @param int   $bound_id   ID that Block Bindings sets.
+	 * @param int[] $dimensions Expected width and height.
+	 */
+	public function test_image_block_uses_bound_id( int $saved_id, int $bound_id, array $dimensions ) {
+		$url = $this->create_media_image();
+		$this->create_image( self::ID + 1, '2024/01/local.jpg', 600, 450 );
+		$this->mark_local( self::ID + 1 );
+		register_block_bindings_source(
+			'nml-test/image-id',
+			[
+				'label'              => 'Image ID',
+				'get_value_callback' => static function () use ( $bound_id ) {
+					return $bound_id;
+				},
+			]
+		);
+
+		$html = do_blocks(
+			sprintf(
+				'<!-- wp:image {"id":%1$d,"sizeSlug":"medium","metadata":{"bindings":{"id":{"source":"nml-test/image-id"}}}} --><figure class="wp-block-image size-medium"><img src="%2$s" alt="" class="wp-image-%1$d"/></figure><!-- /wp:image -->',
+				$saved_id,
+				esc_url( $url )
+			)
+		);
+
+		$this->assertSame( [ $bound_id => $dimensions ], $this->get_image_dimensions( $html ) );
+	}
+
+	/**
+	 * Data provider of Image block markup that VIP's Image block size fix leaves unchanged.
+	 *
+	 * @return array[] Block markup.
+	 */
+	public function data_blocks_without_vip_size() {
+		$image = '<img src="http://example.org/hub.jpg" alt="" class="wp-image-' . self::ID . '"/>';
+
+		return [
+			'full size'     => [ '<figure class="wp-block-image size-full">' . $image . '</figure>' ],
+			'no size class' => [ '<figure class="wp-block-image">' . $image . '</figure>' ],
+			'no figure'     => [ '<div class="wp-block-image size-medium">' . $image . '</div>' ],
+			'no image ID'   => [ '<figure class="wp-block-image size-medium"><img src="http://example.org/hub.jpg" alt=""/></figure>' ],
+		];
+	}
+
+	/**
+	 * VIP's Image block size fix runs on the current site for a block it leaves unchanged.
+	 *
+	 * @dataProvider data_blocks_without_vip_size
+	 *
+	 * @param string $html Block markup.
+	 */
+	public function test_image_block_without_vip_size_does_not_switch( string $html ) {
+		$sites = [];
+
+		$result = vip_fix_image_block_sizes(
+			static function ( $block_content ) use ( &$sites ) {
+				$sites[] = get_current_blog_id();
+
+				return $block_content;
+			},
+			$html
+		);
+
+		$this->assertSame( $html, $result );
+		$this->assertSame( [ $this->content_site_id ], $sites );
+	}
+
+	/**
 	 * A media site image on a content site with its own domain is served from the media site's domain.
 	 */
 	public function test_photon_domain_uses_media_site_domain() {
@@ -258,14 +486,25 @@ class Test_VIP extends Multisite_Test_Case {
 
 		$this->assertSame( home_url(), apply_filters( 'jetpack_photon_domain', '', home_url( '/wp-content/uploads/local.jpg' ) ) );
 		$this->assertSame( 'https://i0.wp.com', apply_filters( 'jetpack_photon_domain', 'https://i0.wp.com', 'https://images.example.net/photo.jpg' ) );
+		$this->assertSame( 'https://example.go-vip.net', apply_filters( 'jetpack_photon_domain', 'https://i0.wp.com', 'https://example.go-vip.net/wp-content/uploads/photo.jpg' ) );
 		$this->assertSame(
 			'http://media.example.test',
 			with_media_site(
 				static function () {
-					return A8C_Files_Utils::filter_photon_domain( '', 'http://media.example.test/wp-content/uploads/hub.jpg' );
+					return apply_filters( 'jetpack_photon_domain', 'https://i0.wp.com', 'http://media.example.test/wp-content/uploads/hub.jpg' );
 				}
 			)
 		);
+	}
+
+	/**
+	 * The media site's domain matches an image URL whatever the case of its hostname.
+	 */
+	public function test_photon_domain_ignores_hostname_case() {
+		update_blog_option( $this->media_site_id, 'home', 'http://media.example.test' );
+		update_blog_option( $this->media_site_id, 'siteurl', 'http://media.example.test' );
+
+		$this->assertSame( 'http://media.example.test', apply_filters( 'jetpack_photon_domain', 'https://i0.wp.com', 'http://MEDIA.Example.test/wp-content/uploads/sites/2/2024/01/hub.jpg' ) );
 	}
 
 	/**
@@ -303,6 +542,16 @@ class Test_VIP extends Multisite_Test_Case {
 				return wp_get_attachment_metadata( self::ID )['sizes'];
 			}
 		);
+	}
+
+	/**
+	 * Returns the width and height of the medium size.
+	 *
+	 * @param array[] $sizes Sizes keyed by name.
+	 * @return int[] Width and height.
+	 */
+	private function get_medium_size( array $sizes ): array {
+		return [ $sizes['medium']['width'], $sizes['medium']['height'] ];
 	}
 
 	/**
